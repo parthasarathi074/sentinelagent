@@ -16,7 +16,11 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from run_live_runtime import seed_missing_agents  # noqa: E402
 from sentinelagent.approval_security import Approval, ApprovalSecurityEngine  # noqa: E402
-from sentinelagent.kafka_adapter import KafkaEventConsumer, KafkaUnavailable  # noqa: E402
+from sentinelagent.kafka_adapter import (  # noqa: E402
+    KafkaEventConsumer,
+    KafkaEventPublisher,
+    KafkaUnavailable,
+)
 from sentinelagent.live_dashboard import LiveDashboardSnapshotProvider  # noqa: E402
 from sentinelagent.models import utc_now  # noqa: E402
 from sentinelagent.persistent_audit import PersistentAuditTrail  # noqa: E402
@@ -347,22 +351,47 @@ def run_operation_file(runtime: AuditedLocalSentinelRuntime, request: Path) -> i
     return 0 if result.accepted else 1
 
 
-def run_kafka_coordinator(runtime: AuditedLocalSentinelRuntime, config_path: Path) -> None:
-    """Run one broker consumer and one owner of the durable analysis state."""
+def load_kafka_config(config_path: Path, *, worker: bool = False) -> dict[str, Any]:
     config = json.loads(config_path.read_text(encoding="utf-8"))
     if not isinstance(config, dict):
         raise ValueError("Kafka coordinator configuration must be an object")
-    fields = ("bootstrap_servers", "group_id", "topic")
+    fields = ["bootstrap_servers", "group_id", "topic"]
+    if worker:
+        fields.append("output_topic")
     extras = set(config) - {*fields, "connection_options"}
-    if extras or any(not isinstance(config.get(field), str) for field in fields):
-        raise ValueError("Kafka configuration requires bootstrap_servers, group_id and topic")
+    if extras or any(
+        not isinstance(config.get(field), str) or not config[field].strip()
+        for field in fields
+    ):
+        raise ValueError(f"Kafka configuration requires {', '.join(fields)}")
     options = config.get("connection_options", {})
     if not isinstance(options, dict):
         raise ValueError("connection_options must be an object")
-    consumer = KafkaEventConsumer(
-        **{field: config[field] for field in fields},
-        connection_options=options,
+    return config
+
+
+def run_kafka_worker(config_path: Path) -> None:
+    """Share intake across consumer-group members and forward validated events."""
+    config = load_kafka_config(config_path, worker=True)
+    output_topic = config.pop("output_topic")
+    if output_topic == config["topic"]:
+        raise ValueError("Worker input and output topics must differ")
+    publisher = KafkaEventPublisher(
+        config["bootstrap_servers"],
+        output_topic,
+        connection_options=config.get("connection_options"),
     )
+    consumer = KafkaEventConsumer(**config)
+    try:
+        while True:
+            consumer.forward_next(publisher)
+    finally:
+        consumer.close()
+
+
+def run_kafka_coordinator(runtime: AuditedLocalSentinelRuntime, config_path: Path) -> None:
+    """Run one broker consumer and one owner of the durable analysis state."""
+    consumer = KafkaEventConsumer(**load_kafka_config(config_path))
     try:
         while True:
             runtime.pipeline.process_pending_events()
@@ -392,6 +421,7 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--approved-operation", type=Path, help="Run a signed local operation file")
     mode.add_argument("--kafka-consumer-config", type=Path, help="Run a Kafka intake coordinator")
+    mode.add_argument("--kafka-worker-config", type=Path, help="Run a partitioned Kafka intake worker")
     mode.add_argument("--resume-recovery", action="store_true", help="Resume interrupted recovery records")
     args = parser.parse_args()
     if args.approved_operation and not args.approval_config:
@@ -404,6 +434,15 @@ def main() -> int:
         logging.warning("Non-loopback bind requested. Add authentication/TLS before network exposure.")
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if args.kafka_worker_config:
+        try:
+            run_kafka_worker(args.kafka_worker_config)
+        except (OSError, ValueError, KafkaUnavailable) as exc:
+            parser.error(f"Kafka worker failed to start ({type(exc).__name__})")
+        except KeyboardInterrupt:
+            logging.info("Shutdown requested")
+        return 0
+
     args.state_dir.mkdir(parents=True, exist_ok=True)
     registry = AgentRegistry(database_path=args.state_dir / "agent-registry.sqlite3")
     audit = PersistentAuditTrail(args.state_dir / "audit-trail.sqlite3")

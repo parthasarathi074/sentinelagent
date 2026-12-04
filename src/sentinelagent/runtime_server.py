@@ -78,6 +78,7 @@ class LocalSentinelRuntime:
             batch_size=batch_size,
             max_wait_seconds=max_wait_seconds,
             recovery_database_path=recovery_database_path,
+            require_security_evidence=True,
         )
         self.dashboard_provider = LiveDashboardSnapshotProvider(
             self.pipeline,

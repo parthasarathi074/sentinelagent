@@ -237,6 +237,37 @@ def test_replayed_approval_does_not_reach_gateway_twice(approved_runtime):
     assert audit.verify_integrity()
 
 
+def test_live_detection_reports_signed_scope_denials_without_disabling_issuer(approved_runtime):
+    runtime, _, store, _, signed = approved_runtime
+    runtime.pipeline.micro_batch_processor.batch_size = 2
+    operation = {**OPERATION, "operation_type": "review_document"}
+    for approval_id in ("out-of-scope-1", "out-of-scope-2"):
+        result = runtime.run_approved_operation(
+            signed(operation, approval_id=approval_id),
+            operation,
+            requested_permission="message:send",
+            request_id="approved-request-001",
+            trace_id="approved-trace-001",
+        )
+        assert result.approval_decision.reason == "OPERATION_NOT_AUTHORIZED"
+        assert result.interaction_result is None
+
+    result = runtime.pipeline.process_pending_events()
+    alert = result["cross_batch_risk_assessments"]["runtime-A-001"]
+    assert alert["risk_level"] == "MEDIUM"
+    assert alert["reasons"] == ["REPEATED_APPROVAL_SECURITY_DENIALS"]
+    assert result["policy_decisions_json"]["runtime-A-001"]["action"] == "MONITOR"
+    assert not store.list_interactions()
+    allowed = runtime.run_approved_operation(
+        signed(OPERATION),
+        OPERATION,
+        requested_permission="message:send",
+        request_id="approved-request-001",
+        trace_id="approved-trace-001",
+    )
+    assert allowed.accepted
+
+
 def test_valid_approval_does_not_bypass_gateway_permission_checks(approved_runtime):
     runtime, engine, store, audit, signed = approved_runtime
     approval = signed(OPERATION)

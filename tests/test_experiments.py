@@ -130,5 +130,16 @@ class TestExperimentRunner(unittest.TestCase):
         )
 
 
+def test_live_policy_separates_routine_traffic_from_edge_denials():
+    normal = run_scenario("normal_operation", event_count=20)
+    denied = run_scenario("unauthorized_access", event_count=20)
+    assert normal.edge_allowed == 20
+    assert normal.detection_metrics["false_positive"] == 0
+    assert normal.detection_metrics["false_positive_rate"] == 0
+    assert denied.edge_denied == 20
+    assert denied.detection_metrics["recall"] == 1
+    assert denied.enforcement_outcomes.get("QUARANTINE", 0) == 0
+
+
 if __name__ == "__main__":
     unittest.main()

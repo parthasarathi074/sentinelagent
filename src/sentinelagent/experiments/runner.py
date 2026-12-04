@@ -99,6 +99,7 @@ def run_scenario(
         registry=registry,
         batch_size=batch_size,
         max_wait_seconds=max_wait_seconds,
+        require_security_evidence=True,
     )
 
     workload = generate_workload(

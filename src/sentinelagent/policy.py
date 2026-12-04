@@ -31,6 +31,9 @@ class PolicyDecision:
 class PolicyEngine:
     """Map analyzed runtime risk evidence to security policy actions."""
 
+    def __init__(self, *, observe_only: bool = False) -> None:
+        self._observe_only = observe_only
+
     def evaluate(
         self,
         runtime_risk_assessments: dict[str, Any],
@@ -79,7 +82,9 @@ class PolicyEngine:
                 if isinstance(reason, str) and reason.strip()
             )
 
-            if risk_level == "HIGH":
+            if self._observe_only:
+                action = PolicyAction.MONITOR
+            elif risk_level == "HIGH":
                 action = PolicyAction.QUARANTINE
             elif risk_level == "MEDIUM":
                 action = PolicyAction.MARK_SUSPICIOUS

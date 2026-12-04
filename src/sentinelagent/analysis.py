@@ -78,6 +78,7 @@ class AnalysisEngine:
         approval_denials_by_reason: dict[str, int] = {}
         suspicious_denials_by_issuer: dict[str, int] = {}
         suspicious_denials_by_issuer_subject: dict[str, dict[str, int]] = {}
+        authorization_denials: dict[str, int] = {}
 
         for event in batch:
             if not isinstance(event, dict):
@@ -160,6 +161,17 @@ class AnalysisEngine:
             is_response_event = event.get("action") == "RETURN_RESPONSE"
             if is_response_event:
                 response_event_count += 1
+            reason = event.get("decision_reason")
+            if (
+                event_type == "INTER_AGENT_REQUEST"
+                and not is_response_event
+                and event.get("decision") == "DENY"
+                and isinstance(reason, str)
+                and reason.startswith(("Permission not granted: ", "Target not authorized: "))
+            ):
+                authorization_denials[source_runtime_id] = (
+                    authorization_denials.get(source_runtime_id, 0) + 1
+                )
 
             if target_runtime_id is not None:
                 if (
@@ -329,6 +341,8 @@ class AnalysisEngine:
         }
         if response_event_count:
             result["response_event_count"] = response_event_count
+        if authorization_denials:
+            result["authorization_denials"] = authorization_denials
         if approval_event_count:
             result["approval_behavior"] = {
                 "event_count": approval_event_count,

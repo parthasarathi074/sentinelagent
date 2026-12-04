@@ -1,5 +1,6 @@
 
 import json
+from unittest.mock import Mock
 
 import pytest
 
@@ -120,3 +121,36 @@ def test_stage_survives_commit_failure_and_rejects_conflicting_redelivery(tmp_pa
             adapter.stage_next(reopened)
         assert reopened.size() == 1
         assert consumer.commit_attempts == 2
+
+
+def test_worker_commits_only_after_successful_output_delivery():
+    event = {
+        "event_id": "worker-1", "edge_id": "edge-A",
+        "event_type": "INTER_AGENT_REQUEST", "schema_version": "1.0",
+    }
+    upstream = Mock()
+    message = upstream.poll.return_value
+    message.error.return_value = None
+    message.key.return_value = b"edge-A"
+    message.value.return_value = json.dumps(event).encode()
+    upstream.commit.return_value = []
+    worker = KafkaEventConsumer("localhost:9092", "workers", "raw", consumer=upstream)
+
+    downstream = Mock()
+    publisher = KafkaEventPublisher("localhost:9092", "validated", producer=downstream)
+    downstream.flush.return_value = 0
+    with pytest.raises(RuntimeError, match="successful delivery report"):
+        worker.forward_next(publisher)
+    upstream.commit.assert_not_called()
+
+    def flush(timeout):
+        assert upstream.commit.call_count == 0
+        delivery = downstream.produce.call_args
+        assert delivery.kwargs["key"] == b"edge-A"
+        assert json.loads(delivery.kwargs["value"]) == event
+        delivery.kwargs["callback"](None, None)
+        return 0
+
+    downstream.flush.side_effect = flush
+    assert worker.forward_next(publisher)
+    upstream.commit.assert_called_once_with(message=message, asynchronous=False)
