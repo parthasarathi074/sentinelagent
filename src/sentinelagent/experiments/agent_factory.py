@@ -16,6 +16,8 @@ PERMISSIONS = (
 def create_agent_registry(
     agent_count: int = 5,
     seed: int = 42,
+    *,
+    approval_fixture: bool = False,
 ) -> AgentRegistry:
     """Create an isolated registry containing reproducible active agents."""
     if not 5 <= agent_count <= 10:
@@ -45,7 +47,7 @@ def create_agent_registry(
             runtime_agent_id=f"runtime-{index:02d}-001",
             role=rng.choice(ROLES),
             version="1.0",
-            permissions=set(PERMISSIONS),
+            permissions=set(PERMISSIONS) | ({"approval:issue"} if approval_fixture else set()),
             allowed_targets=allowed_targets,
             credentials_reference=f"experiment-cred-{index:02d}-001",
         )

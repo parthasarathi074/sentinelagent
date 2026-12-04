@@ -12,6 +12,49 @@ from scripts.run_live_runtime import seed_missing_agents  # noqa: E402
 from scripts.run_audited_runtime import AuditedLocalSentinelRuntime  # noqa: E402
 from sentinelagent.persistent_audit import PersistentAuditTrail  # noqa: E402
 from sentinelagent.registry import AgentRegistry  # noqa: E402
+from sentinelagent.models import AgentStatus  # noqa: E402
+
+
+def test_detection_restores_acknowledged_batches_without_replaying_actions(tmp_path):
+    registry_path = tmp_path / "registry.sqlite3"
+    audit_path = tmp_path / "audit.sqlite3"
+    with AgentRegistry(database_path=registry_path) as registry, PersistentAuditTrail(
+        audit_path
+    ) as audit:
+        seed_missing_agents(registry, ROOT / "config" / "local-agents.example.json")
+        runtime = AuditedLocalSentinelRuntime(registry, audit, batch_size=1)
+        request = {
+            "trace_id": "restart-trace",
+            "edge_id": "restart-edge",
+            "source_runtime_id": "runtime-A-001",
+            "target_runtime_id": "runtime-B-001",
+            "action": "SEND_MESSAGE",
+        }
+        runtime.submit_edge_request({
+            **request, "request_id": "completed", "requested_permission": "admin:delete"
+        })
+        runtime.pipeline.process_pending_events()
+        runtime.submit_edge_request({
+            **request, "request_id": "pending", "requested_permission": "message:send"
+        })
+        before = runtime.pipeline.snapshot()
+        records = audit.list_recent()
+        runtime.close()
+
+    with AgentRegistry(database_path=registry_path) as registry, PersistentAuditTrail(
+        audit_path
+    ) as audit:
+        runtime = AuditedLocalSentinelRuntime(registry, audit, batch_size=1)
+        try:
+            assert runtime.pipeline.snapshot() == before
+            assert audit.list_recent() == records
+            assert registry.get("runtime-A-001").status is AgentStatus.ACTIVE
+            result = runtime.pipeline.process_pending_events()
+            assert result["event_ids"] == ["pending"]
+            assert result["authorization_denials"] == {"runtime-A-001": 1}
+            assert runtime.pipeline.snapshot()["batches_processed"] == 2
+        finally:
+            runtime.close()
 
 
 def test_allowed_and_denied_requests_appear_in_durable_audit(tmp_path):

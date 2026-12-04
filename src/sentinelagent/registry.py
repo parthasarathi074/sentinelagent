@@ -7,6 +7,7 @@ from functools import wraps
 from pathlib import Path
 from threading import Condition, RLock
 from typing import Dict
+from uuid import uuid4
 
 from .models import AgentRecord, AgentStatus, utc_now
 
@@ -274,6 +275,20 @@ class AgentRegistry:
                 raise
 
             return deepcopy(agent)
+
+    @_registry_synchronized
+    def credential_runtime(self, runtime_agent_id: str, *, rotate: bool = False) -> AgentRecord:
+        """Provision or rotate the credential reference of an active runtime."""
+        agent = self._get_internal(runtime_agent_id)
+        if agent.status is not AgentStatus.ACTIVE:
+            raise PermissionError("Only active runtimes can receive credentials")
+        if rotate or not agent.credentials_reference:
+            candidate = deepcopy(agent)
+            candidate.credentials_reference = f"credential-{uuid4().hex}"
+            self._save_agent(candidate)
+            self._agents[runtime_agent_id] = candidate
+            agent = candidate
+        return deepcopy(agent)
 
     def mark_suspicious(self, runtime_agent_id: str) -> AgentRecord:
         with self._execution_condition:

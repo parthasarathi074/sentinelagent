@@ -17,7 +17,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from threading import RLock
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 
 class PersistentEventStream:
@@ -539,6 +539,36 @@ class PersistentEventStream:
                 "Cannot identify a batch not consumed by this stream"
             )
         return batch_id
+
+    def acknowledged_batches(self) -> Iterator[tuple[str, list[Any]]]:
+        """Read historical batches in publication order without dispatching their events."""
+        with self._connection_lock:
+            rows = self._connection.execute(
+                """
+                SELECT batch_events.batch_id, events.event_json
+                FROM batches
+                JOIN batch_events USING (batch_id)
+                JOIN events USING (sequence_number)
+                WHERE batches.status = 'acknowledged' AND events.status = 'completed'
+                ORDER BY (
+                    SELECT MIN(sequence_number) FROM batch_events AS first_event
+                    WHERE first_event.batch_id = batches.batch_id
+                ), events.sequence_number
+                """
+            )
+            try:
+                batch_id = None
+                batch = []
+                for row in rows:
+                    if batch_id is not None and row["batch_id"] != batch_id:
+                        yield batch_id, batch
+                        batch = []
+                    batch_id = row["batch_id"]
+                    batch.append(json.loads(row["event_json"]))
+                if batch_id is not None:
+                    yield batch_id, batch
+            finally:
+                rows.close()
 
     def restore_batch(
         self,

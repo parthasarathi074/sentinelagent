@@ -31,10 +31,17 @@ class AnalysisPipeline:
         batch_size: int = 100,
         max_wait_seconds: float = 1.0,
         recovery_database_path: str | Path | None = None,
+        require_security_evidence: bool = False,
+        policy_engine: PolicyEngine | None = None,
     ) -> None:
         self.analysis_engine = AnalysisEngine()
-        self.cross_batch_analyzer = CrossBatchAnalyzer()
-        self.policy_engine = PolicyEngine()
+        self.cross_batch_analyzer = CrossBatchAnalyzer(
+            require_security_evidence=require_security_evidence
+        )
+        self.policy_engine = (
+            policy_engine if policy_engine is not None
+            else PolicyEngine(observe_only=require_security_evidence)
+        )
         self.registry = registry
         self.metrics = Metrics()
         self.policy_enforcer = (
@@ -54,6 +61,12 @@ class AnalysisPipeline:
         self.event_stream = (
             event_stream if event_stream is not None else EventStream()
         )
+        restore_batches = getattr(self.event_stream, "acknowledged_batches", None)
+        if callable(restore_batches):
+            for batch_id, events in restore_batches():
+                self.cross_batch_analyzer.process_batch(
+                    self.analysis_engine.analyze(events), batch_id=batch_id
+                )
         self.sentinel_edge = (
             SentinelEdge(
                 registry=registry,
@@ -121,6 +134,9 @@ class AnalysisPipeline:
         )
         for evidence_key in (
             "response_event_count",
+            "authorization_denials",
+            "data_lineage",
+            "graph_risk_assessments",
             "approval_behavior",
             "approval_coordination_assessment",
         ):

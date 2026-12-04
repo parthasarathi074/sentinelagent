@@ -3,13 +3,17 @@ import json
 from typing import Any
 
 from sentinelagent.interaction_graph import InteractionGraph
+from sentinelagent.data_lineage import DataLineage
 
 
 # APPROVAL_BEHAVIOR_CROSS_BATCH_V1
 class CrossBatchAnalyzer:
     """Accumulate runtime interaction evidence across completed batches."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, require_security_evidence: bool = False) -> None:
+        self._require_security_evidence = require_security_evidence
+        self._authorization_denials: dict[str, int] = {}
+        self._lineage = DataLineage()
         self._interaction_counts: dict[str, dict[str, int]] = {}
         self._batches_processed = 0
         self._processed_batch_ids: set[str] = set()
@@ -185,6 +189,15 @@ class CrossBatchAnalyzer:
             )
 
         self._interaction_counts = staged_counts
+        for operation in analysis_result.get("data_operations", ()):
+            self._lineage.record(operation)
+        authorization_denials = analysis_result.get("authorization_denials")
+        if isinstance(authorization_denials, dict):
+            for runtime_id, count in authorization_denials.items():
+                if isinstance(runtime_id, str) and type(count) is int and count > 0:
+                    self._authorization_denials[runtime_id] = (
+                        self._authorization_denials.get(runtime_id, 0) + count
+                    )
         self._batches_processed += 1
         if batch_id is not None:
             self._processed_batch_ids.add(batch_id)
@@ -264,6 +277,11 @@ class CrossBatchAnalyzer:
         }
         if self._response_event_count:
             result["response_event_count"] = self._response_event_count
+        if self._authorization_denials:
+            result["authorization_denials"] = dict(self._authorization_denials)
+        lineage = self._lineage.snapshot()
+        if lineage["operations"]:
+            result["data_lineage"] = lineage
         if self._approval_event_count:
             result["approval_behavior"] = {
                 "event_count": self._approval_event_count,
@@ -279,4 +297,23 @@ class CrossBatchAnalyzer:
                 },
             }
             result["approval_coordination_assessment"] = self._approval_coordination_assessment()
+        if self._require_security_evidence:
+            result["graph_risk_assessments"] = runtime_risk_assessments
+            assessments = {}
+            for runtime_id in sorted(
+                interaction_counts.keys()
+                | self._authorization_denials.keys()
+                | self._suspicious_denials_by_issuer.keys()
+            ):
+                reasons = []
+                if self._authorization_denials.get(runtime_id, 0):
+                    reasons.append("EDGE_PERMISSION_OR_TARGET_DENIED")
+                if self._suspicious_denials_by_issuer.get(runtime_id, 0) >= 2:
+                    reasons.append("REPEATED_APPROVAL_SECURITY_DENIALS")
+                assessments[runtime_id] = {
+                    "risk_score": 20 if reasons else 0,
+                    "risk_level": "MEDIUM" if reasons else "LOW",
+                    "reasons": reasons,
+                }
+            result["runtime_risk_assessments"] = assessments
         return result

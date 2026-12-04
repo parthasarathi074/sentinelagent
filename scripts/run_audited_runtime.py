@@ -5,7 +5,9 @@ import argparse
 import json
 import logging
 import os
+import ssl
 import sys
+import time
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -16,13 +18,24 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from run_live_runtime import seed_missing_agents  # noqa: E402
 from sentinelagent.approval_security import Approval, ApprovalSecurityEngine  # noqa: E402
-from sentinelagent.kafka_adapter import KafkaEventConsumer, KafkaUnavailable  # noqa: E402
+from sentinelagent.checkpoint_workflow import CheckpointWorkflow  # noqa: E402
+from sentinelagent.data_lineage import data_operation_evidence  # noqa: E402
+from sentinelagent.edge_admission import EdgeAdmission  # noqa: E402
+from sentinelagent.kafka_adapter import (  # noqa: E402
+    KafkaEventConsumer,
+    KafkaEventExporter,
+    KafkaEventPublisher,
+    KafkaUnavailable,
+)
+from sentinelagent.lifecycle_authority import RemoteLifecycleAuthority  # noqa: E402
 from sentinelagent.live_dashboard import LiveDashboardSnapshotProvider  # noqa: E402
 from sentinelagent.models import utc_now  # noqa: E402
+from sentinelagent.opa_policy import OPAPolicyEngine  # noqa: E402
 from sentinelagent.persistent_audit import PersistentAuditTrail  # noqa: E402
 from sentinelagent.persistent_event_stream import PersistentEventStream  # noqa: E402
 from sentinelagent.interaction_store import InteractionStore  # noqa: E402
 from sentinelagent.registry import AgentRegistry  # noqa: E402
+from sentinelagent.runtime_credentials import RuntimeCredentialAuthority  # noqa: E402
 from sentinelagent.recovery_context import VerifiedRecoveryContextBuilder  # noqa: E402
 from sentinelagent.runtime_server import LocalSentinelRuntime, create_runtime_server  # noqa: E402
 
@@ -131,6 +144,8 @@ def _build_runtime_audit_event(
         return _build_edge_audit_event(event)
     if event.get("event_type") == "APPROVAL_VERIFICATION":
         return _build_approval_audit_event(event)
+    if event.get("event_type") in ("DATA_READ", "DATA_WRITE"):
+        return {**data_operation_evidence(event), "captured_at": utc_now()}
 
     return _build_interaction_failure_audit_event(event)
 
@@ -347,28 +362,71 @@ def run_operation_file(runtime: AuditedLocalSentinelRuntime, request: Path) -> i
     return 0 if result.accepted else 1
 
 
-def run_kafka_coordinator(runtime: AuditedLocalSentinelRuntime, config_path: Path) -> None:
-    """Run one broker consumer and one owner of the durable analysis state."""
+def load_kafka_config(config_path: Path, *, worker: bool = False) -> dict[str, Any]:
     config = json.loads(config_path.read_text(encoding="utf-8"))
     if not isinstance(config, dict):
         raise ValueError("Kafka coordinator configuration must be an object")
-    fields = ("bootstrap_servers", "group_id", "topic")
+    fields = ["bootstrap_servers", "group_id", "topic"]
+    if worker:
+        fields.append("output_topic")
     extras = set(config) - {*fields, "connection_options"}
-    if extras or any(not isinstance(config.get(field), str) for field in fields):
-        raise ValueError("Kafka configuration requires bootstrap_servers, group_id and topic")
+    if extras or any(
+        not isinstance(config.get(field), str) or not config[field].strip()
+        for field in fields
+    ):
+        raise ValueError(f"Kafka configuration requires {', '.join(fields)}")
     options = config.get("connection_options", {})
     if not isinstance(options, dict):
         raise ValueError("connection_options must be an object")
-    consumer = KafkaEventConsumer(
-        **{field: config[field] for field in fields},
-        connection_options=options,
+    return config
+
+
+def run_kafka_worker(config_path: Path) -> None:
+    """Share intake across consumer-group members and forward validated events."""
+    config = load_kafka_config(config_path, worker=True)
+    output_topic = config.pop("output_topic")
+    if output_topic == config["topic"]:
+        raise ValueError("Worker input and output topics must differ")
+    publisher = KafkaEventPublisher(
+        config["bootstrap_servers"],
+        output_topic,
+        connection_options=config.get("connection_options"),
     )
+    consumer = KafkaEventConsumer(**config)
+    try:
+        while True:
+            consumer.forward_next(publisher)
+    finally:
+        consumer.close()
+
+
+def run_kafka_coordinator(runtime: AuditedLocalSentinelRuntime, config_path: Path) -> None:
+    """Run one broker consumer and one owner of the durable analysis state."""
+    consumer = KafkaEventConsumer(**load_kafka_config(config_path))
     try:
         while True:
             runtime.pipeline.process_pending_events()
             consumer.stage_next(runtime.pipeline.event_stream, timeout=0.1)
     finally:
         consumer.close()
+
+
+def run_kafka_exporter(config_path: Path, state_dir: Path) -> None:
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    if not isinstance(config, dict) or set(config) - {
+        "bootstrap_servers", "topic", "connection_options"
+    }:
+        raise ValueError("Invalid Kafka exporter configuration")
+    publisher = KafkaEventPublisher(**config)
+    exporter = KafkaEventExporter(
+        state_dir / "audit-trail.sqlite3", state_dir / "kafka-export.sqlite3", publisher
+    )
+    try:
+        while True:
+            if not exporter.publish_next():
+                time.sleep(0.1)
+    finally:
+        exporter.close()
 
 
 def main() -> int:
@@ -389,13 +447,50 @@ def main() -> int:
         help="JSON config used only to register missing local agents",
     )
     parser.add_argument("--approval-config", type=Path, help="Trusted public keys and scopes")
+    parser.add_argument("--opa-url", default=os.getenv("SENTINEL_OPA_URL"))
+    parser.add_argument("--edge-rules", type=Path, help="Action, resource and quota configuration")
+    parser.add_argument("--tls-cert", type=Path)
+    parser.add_argument("--tls-key", type=Path)
+    parser.add_argument("--serve-lifecycle-authority", action="store_true")
+    parser.add_argument("--lifecycle-url", help="Authoritative HTTPS origin for this Edge host")
+    parser.add_argument("--lifecycle-ca", help="CA trust file for the lifecycle authority")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--approved-operation", type=Path, help="Run a signed local operation file")
     mode.add_argument("--kafka-consumer-config", type=Path, help="Run a Kafka intake coordinator")
+    mode.add_argument("--kafka-worker-config", type=Path, help="Run a partitioned Kafka intake worker")
+    mode.add_argument("--kafka-export-config", type=Path, help="Publish committed local telemetry")
     mode.add_argument("--resume-recovery", action="store_true", help="Resume interrupted recovery records")
+    mode.add_argument("--start-workflow", type=Path, help="Checkpoint a local UTF-8 message for review")
+    mode.add_argument("--resume-workflow", metavar="ID", help="Resolve a pending workflow checkpoint")
+    mode.add_argument("--issue-runtime-token", metavar="RUNTIME_ID")
+    parser.add_argument("--runtime-token-out", type=Path)
+    parser.add_argument("--rotate-runtime-token", action="store_true")
+    parser.add_argument("--workflow-id")
+    parser.add_argument("--workflow-decision", choices=("allow", "deny"))
     args = parser.parse_args()
+    service_token = os.getenv("SENTINEL_LIFECYCLE_SERVICE_TOKEN")
+    if (args.serve_lifecycle_authority or args.lifecycle_url) and not service_token:
+        parser.error("Set SENTINEL_LIFECYCLE_SERVICE_TOKEN for distributed lifecycle checks")
+    if args.lifecycle_url and (
+        args.serve_lifecycle_authority or args.opa_url or args.issue_runtime_token
+        or args.resume_recovery or args.kafka_consumer_config
+    ):
+        parser.error("Run authoritative policy, token issuance, and lifecycle recovery on the authority")
+    try:
+        remote_lifecycle = (
+            RemoteLifecycleAuthority(args.lifecycle_url, service_token, ca_file=args.lifecycle_ca)
+            if args.lifecycle_url else None
+        )
+    except (OSError, ValueError) as exc:
+        parser.error(f"Invalid remote lifecycle configuration ({type(exc).__name__})")
     if args.approved_operation and not args.approval_config:
         parser.error("--approved-operation requires --approval-config")
+    if args.start_workflow and not args.workflow_id:
+        parser.error("--start-workflow requires --workflow-id")
+    if args.resume_workflow and not args.workflow_decision:
+        parser.error("--resume-workflow requires --workflow-decision")
+    if args.issue_runtime_token and not args.runtime_token_out:
+        parser.error("--issue-runtime-token requires --runtime-token-out")
     if args.batch_size <= 0 or args.max_wait_seconds <= 0:
         parser.error("--batch-size and --max-wait-seconds must be greater than zero")
     if not 0 <= args.port <= 65535:
@@ -404,10 +499,29 @@ def main() -> int:
         logging.warning("Non-loopback bind requested. Add authentication/TLS before network exposure.")
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if args.kafka_export_config:
+        try:
+            run_kafka_exporter(args.kafka_export_config, args.state_dir)
+        except (OSError, TypeError, ValueError, KafkaUnavailable) as exc:
+            parser.error(f"Kafka exporter failed ({type(exc).__name__})")
+        except KeyboardInterrupt:
+            logging.info("Shutdown requested")
+        return 0
+
+    if args.kafka_worker_config:
+        try:
+            run_kafka_worker(args.kafka_worker_config)
+        except (OSError, ValueError, KafkaUnavailable) as exc:
+            parser.error(f"Kafka worker failed to start ({type(exc).__name__})")
+        except KeyboardInterrupt:
+            logging.info("Shutdown requested")
+        return 0
+
     args.state_dir.mkdir(parents=True, exist_ok=True)
     registry = AgentRegistry(database_path=args.state_dir / "agent-registry.sqlite3")
     audit = PersistentAuditTrail(args.state_dir / "audit-trail.sqlite3")
     server = None
+    lifecycle_consumer = None
     interaction_store = None
     approval_engine = None
     runtime = None
@@ -442,6 +556,38 @@ def main() -> int:
             parser.error("--approval-config requires an encrypted interaction store")
         inserted = seed_missing_agents(registry, args.config.resolve())
         logging.info("Loaded registry; newly registered local agents=%d", inserted)
+        credential_authority = None
+        credential_key = os.getenv("SENTINEL_RUNTIME_CREDENTIAL_KEY")
+        if credential_key:
+            try:
+                credential_authority = RuntimeCredentialAuthority(
+                    registry, bytes.fromhex(credential_key)
+                )
+            except ValueError:
+                parser.error("Invalid runtime credential key")
+        if args.issue_runtime_token:
+            if credential_authority is None:
+                parser.error("Set SENTINEL_RUNTIME_CREDENTIAL_KEY before issuing tokens")
+            try:
+                token_path = args.runtime_token_out
+                fd = os.open(token_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except OSError:
+                parser.error("Cannot create runtime token file")
+            try:
+                with os.fdopen(fd, "w", encoding="ascii") as output:
+                    token = credential_authority.issue(
+                        args.issue_runtime_token, rotate=args.rotate_runtime_token
+                    )
+                    audit.record({
+                        "event_type": "RUNTIME_CREDENTIAL_ISSUED",
+                        "runtime_id": args.issue_runtime_token,
+                        "rotated": args.rotate_runtime_token,
+                    })
+                    output.write(token + "\n")
+            except (KeyError, OSError, PermissionError):
+                token_path.unlink(missing_ok=True)
+                parser.error("Runtime credential issuance failed")
+            return 0
         if args.approval_config:
             try:
                 approval_engine = load_approval_engine(args.approval_config, registry, args.state_dir)
@@ -454,13 +600,48 @@ def main() -> int:
             max_wait_seconds=args.max_wait_seconds,
             interaction_store=interaction_store,
             approval_security_engine=approval_engine,
+            policy_engine=OPAPolicyEngine(args.opa_url) if args.opa_url else None,
         )
+        if remote_lifecycle is not None:
+            runtime.pipeline.sentinel_edge.lifecycle_policy = remote_lifecycle.admit_edge
+        if args.edge_rules:
+            try:
+                settings = json.loads(args.edge_rules.read_text(encoding="utf-8"))
+                runtime.pipeline.sentinel_edge.admission_policy = EdgeAdmission(**settings)
+            except (OSError, ValueError, TypeError):
+                parser.error("Invalid Edge rule configuration")
+        if args.start_workflow or args.resume_workflow:
+            if runtime.agent_orchestrator is None:
+                parser.error("Workflows require an encrypted interaction store")
+            checkpoint = None
+            try:
+                key = bytes.fromhex(os.environ["SENTINEL_WORKFLOW_KEY"])
+                checkpoint = CheckpointWorkflow(
+                    runtime.agent_orchestrator, args.state_dir / "workflows.sqlite3", key, audit.record
+                )
+                if args.start_workflow:
+                    with args.start_workflow.open("rb") as file:
+                        message = file.read(65537).decode("utf-8")
+                    result = checkpoint.start(args.workflow_id, message)
+                else:
+                    result = checkpoint.resume(
+                        args.resume_workflow, args.workflow_decision == "allow"
+                    )
+                print(json.dumps(result, ensure_ascii=False))
+            except ImportError:
+                parser.error('Install the workflow extra with pip install -e ".[workflow]"')
+            except (KeyError, ValueError, OSError):
+                parser.error("Invalid workflow key, input or state")
+            finally:
+                if checkpoint is not None:
+                    checkpoint.close()
+            return 0
         if args.approved_operation:
             try:
                 return run_operation_file(runtime, args.approved_operation)
             except (OSError, TypeError, ValueError):
                 parser.error("Invalid approved-operation file")
-        if args.kafka_consumer_config:
+        if args.kafka_consumer_config and not args.serve_lifecycle_authority:
             try:
                 run_kafka_coordinator(runtime, args.kafka_consumer_config)
             except KafkaUnavailable as exc:
@@ -480,6 +661,7 @@ def main() -> int:
                 (400, "invalid_request_body_size"),
                 (400, "invalid_edge_request"),
                 (404, "not_found"),
+                (403, "agent_credential_rejected"),
                 (413, "invalid_request_body_size"),
                 (415, "content_type_must_be_application_json"),
             }
@@ -496,14 +678,42 @@ def main() -> int:
                 }
             )
 
-        server = create_runtime_server(
-            runtime,
-            host=args.host,
-            port=args.port,
-            rejection_callback=audit_http_rejection,
-        )
+        tls_context = None
+        if args.tls_cert or args.tls_key:
+            if not args.tls_cert or not args.tls_key:
+                parser.error("--tls-cert and --tls-key must be supplied together")
+            tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls_context.minimum_version = ssl.TLSVersion.TLSv1_2
+            tls_context.load_cert_chain(args.tls_cert, args.tls_key)
+        try:
+            poll_telemetry = None
+            if args.kafka_consumer_config and args.serve_lifecycle_authority:
+                lifecycle_consumer = KafkaEventConsumer(
+                    **load_kafka_config(args.kafka_consumer_config)
+                )
+
+                def poll_telemetry() -> None:
+                    lifecycle_consumer.stage_next(runtime.pipeline.event_stream, timeout=0.05)
+
+            server = create_runtime_server(
+                runtime,
+                host=args.host,
+                port=args.port,
+                rejection_callback=audit_http_rejection,
+                tls_context=tls_context,
+                viewer_password=os.getenv("SENTINEL_VIEWER_PASSWORD"),
+                operator_password=os.getenv("SENTINEL_OPERATOR_PASSWORD"),
+                credential_authority=credential_authority,
+                remote_lifecycle=remote_lifecycle,
+                lifecycle_service_token=service_token if args.serve_lifecycle_authority else None,
+                poll_telemetry=poll_telemetry,
+            )
+        except (OSError, ValueError, KafkaUnavailable) as exc:
+            parser.error(str(exc))
+        scheme = "https" if tls_context is not None else "http"
         logging.info(
-            "Audited SentinelAgent runtime listening on http://%s:%d",
+            "Audited SentinelAgent runtime listening on %s://%s:%d",
+            scheme,
             args.host,
             server.server_address[1],
         )
@@ -512,7 +722,8 @@ def main() -> int:
             args.state_dir / "audit-trail.sqlite3",
         )
         logging.info(
-            "Dashboard: http://%s:%d/ | Submit edge events: POST /api/edge-requests",
+            "Dashboard: %s://%s:%d/ | Submit edge events: POST /api/edge-requests",
+            scheme,
             args.host,
             server.server_address[1],
         )
@@ -523,6 +734,8 @@ def main() -> int:
     finally:
         if server is not None:
             server.server_close()
+        if lifecycle_consumer is not None:
+            lifecycle_consumer.close()
         if runtime is not None:
             try:
                 runtime.close()
