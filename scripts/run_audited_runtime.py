@@ -16,7 +16,13 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from run_live_runtime import seed_missing_agents  # noqa: E402
 from sentinelagent.approval_security import Approval, ApprovalSecurityEngine  # noqa: E402
-from sentinelagent.kafka_adapter import KafkaEventConsumer, KafkaUnavailable  # noqa: E402
+from sentinelagent.kafka_adapter import (  # noqa: E402
+    KafkaConfig,
+    KafkaDisconnectedError,
+    KafkaEventConsumer,
+    KafkaUnavailable,
+    ensure_kafka_topic,
+)
 from sentinelagent.live_dashboard import LiveDashboardSnapshotProvider  # noqa: E402
 from sentinelagent.models import utc_now  # noqa: E402
 from sentinelagent.persistent_audit import PersistentAuditTrail  # noqa: E402
@@ -123,6 +129,36 @@ def _build_approval_audit_event(
     }
 
 
+def _build_orchestration_audit_event(
+    event: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Build a metadata-only audit record for LangGraph orchestration lifecycle events."""
+    event_type = event.get("event_type")
+    if not isinstance(event_type, str) or not event_type.startswith("ORCHESTRATION_"):
+        return None
+    source = event.get("source_agent")
+    target = event.get("target_agent")
+    if not isinstance(source, dict):
+        source = {}
+    if not isinstance(target, dict):
+        target = {}
+    return {
+        "event_type": event_type,
+        "captured_at": _safe_text(event.get("timestamp")) or utc_now(),
+        "workflow_id": _safe_text(event.get("workflow_id")),
+        "request_id": _safe_text(event.get("request_id")),
+        "trace_id": _safe_text(event.get("trace_id")),
+        "edge_id": _safe_text(event.get("edge_id")),
+        "source_runtime_id": _safe_text(source.get("runtime_id")),
+        "target_runtime_id": _safe_text(target.get("runtime_id")),
+        "status": _safe_text(event.get("status")),
+        "attempt": event.get("attempt"),
+        "decision": _safe_text(event.get("decision")),
+        "reason": _safe_text(event.get("decision_reason")),
+        "error_type": _safe_text(event.get("error_type")),
+    }
+
+
 def _build_runtime_audit_event(
     event: dict[str, Any],
 ) -> dict[str, Any] | None:
@@ -131,6 +167,9 @@ def _build_runtime_audit_event(
         return _build_edge_audit_event(event)
     if event.get("event_type") == "APPROVAL_VERIFICATION":
         return _build_approval_audit_event(event)
+    orchestration_event = _build_orchestration_audit_event(event)
+    if orchestration_event is not None:
+        return orchestration_event
 
     return _build_interaction_failure_audit_event(event)
 
@@ -181,6 +220,16 @@ class AuditedLocalSentinelRuntime(LocalSentinelRuntime):
             ):
                 kwargs["recovery_database_path"] = (
                     Path(audit_database_path).with_name("recovery.sqlite3")
+                )
+
+        if "orchestrator_checkpoint_db" not in kwargs:
+            audit_database_path = getattr(audit_trail, "database_path", None)
+            if (
+                audit_database_path is not None
+                and str(audit_database_path) != ":memory:"
+            ):
+                kwargs["orchestrator_checkpoint_db"] = (
+                    Path(audit_database_path).with_name("orchestrator-checkpoints.sqlite3")
                 )
 
         super().__init__(
@@ -347,26 +396,41 @@ def run_operation_file(runtime: AuditedLocalSentinelRuntime, request: Path) -> i
     return 0 if result.accepted else 1
 
 
-def run_kafka_coordinator(runtime: AuditedLocalSentinelRuntime, config_path: Path) -> None:
+def run_kafka_coordinator(
+    runtime: AuditedLocalSentinelRuntime,
+    config_path: Path | None = None,
+    *,
+    kafka_config: KafkaConfig | None = None,
+    ensure_topic: bool = False,
+) -> None:
     """Run one broker consumer and one owner of the durable analysis state."""
-    config = json.loads(config_path.read_text(encoding="utf-8"))
-    if not isinstance(config, dict):
-        raise ValueError("Kafka coordinator configuration must be an object")
-    fields = ("bootstrap_servers", "group_id", "topic")
-    extras = set(config) - {*fields, "connection_options"}
-    if extras or any(not isinstance(config.get(field), str) for field in fields):
-        raise ValueError("Kafka configuration requires bootstrap_servers, group_id and topic")
-    options = config.get("connection_options", {})
-    if not isinstance(options, dict):
-        raise ValueError("connection_options must be an object")
-    consumer = KafkaEventConsumer(
-        **{field: config[field] for field in fields},
-        connection_options=options,
-    )
+    if kafka_config is not None:
+        if ensure_topic:
+            ensure_kafka_topic(kafka_config)
+        consumer = KafkaEventConsumer.from_config(kafka_config)
+    else:
+        assert config_path is not None
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        if not isinstance(config, dict):
+            raise ValueError("Kafka coordinator configuration must be an object")
+        fields = ("bootstrap_servers", "group_id", "topic")
+        extras = set(config) - {*fields, "connection_options"}
+        if extras or any(not isinstance(config.get(field), str) for field in fields):
+            raise ValueError("Kafka configuration requires bootstrap_servers, group_id and topic")
+        options = config.get("connection_options", {})
+        if not isinstance(options, dict):
+            raise ValueError("connection_options must be an object")
+        consumer = KafkaEventConsumer(
+            **{field: config[field] for field in fields},
+            connection_options=options,
+        )
     try:
         while True:
             runtime.pipeline.process_pending_events()
-            consumer.stage_next(runtime.pipeline.event_stream, timeout=0.1)
+            try:
+                consumer.stage_next(runtime.pipeline.event_stream, timeout=0.1)
+            except KafkaDisconnectedError as exc:
+                logging.warning("kafka_consumer_transient_error error=%s", exc)
     finally:
         consumer.close()
 
@@ -392,6 +456,7 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--approved-operation", type=Path, help="Run a signed local operation file")
     mode.add_argument("--kafka-consumer-config", type=Path, help="Run a Kafka intake coordinator")
+    mode.add_argument("--kafka-from-env", action="store_true", help="Run Kafka coordinator from KAFKA_* environment variables")
     mode.add_argument("--resume-recovery", action="store_true", help="Resume interrupted recovery records")
     args = parser.parse_args()
     if args.approved_operation and not args.approval_config:
@@ -466,6 +531,16 @@ def main() -> int:
             except KafkaUnavailable as exc:
                 parser.error(str(exc))
             return 0
+        if args.kafka_from_env:
+            try:
+                run_kafka_coordinator(
+                    runtime,
+                    kafka_config=KafkaConfig.from_env(),
+                    ensure_topic=True,
+                )
+            except KafkaUnavailable as exc:
+                parser.error(str(exc))
+            return 0
         if args.resume_recovery:
             recoveries = runtime.pipeline.recovery_manager.resume_pending_recoveries()
             outcomes = {runtime_id: record.to_dict() for runtime_id, record in recoveries.items()}
@@ -501,6 +576,8 @@ def main() -> int:
             host=args.host,
             port=args.port,
             rejection_callback=audit_http_rejection,
+            api_token=os.getenv("SENTINEL_API_TOKEN") or None,
+            admin_token=os.getenv("SENTINEL_ADMIN_TOKEN") or None,
         )
         logging.info(
             "Audited SentinelAgent runtime listening on http://%s:%d",

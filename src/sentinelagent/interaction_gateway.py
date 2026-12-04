@@ -13,9 +13,9 @@ from typing import Any
 from uuid import uuid4
 
 from .agent_runtime import AgentExecutor
-from .edge import SentinelEdge
+from .edge import SentinelEdge, compute_sender_token
 from .interaction_store import InteractionStore
-from .models import EdgeDecision, EdgeRequest, EdgeResult, utc_now
+from .models import EdgeDecision, EdgeRequest, EdgeResult, LogicalEdgeContext, utc_now
 
 
 InteractionEventSink = Callable[[dict[str, Any]], None]
@@ -30,6 +30,8 @@ class InteractionResult:
     response_payload: dict[str, Any] | None
     request_snapshot_hash: str | None = None
     response_snapshot_hash: str | None = None
+    edge_context: LogicalEdgeContext | None = None
+    lineage: tuple[str, ...] = ()
 
 
 class InteractionFailureRecordingError(RuntimeError):
@@ -149,6 +151,9 @@ class InteractionGateway:
             "request_id": request.request_id,
             "trace_id": request.trace_id,
             "edge_id": request.edge_id,
+            "parent_event_id": request.request_id,
+            "root_event_id": request.root_event_id or request.request_id,
+            "attempt": request.attempt,
             "source_agent": {
                 "runtime_id": request.source_runtime_id,
             },
@@ -180,6 +185,10 @@ class InteractionGateway:
 
         if not isinstance(request_payload, Mapping):
             raise TypeError("request_payload must be a mapping")
+
+        validation_error = SentinelEdge._validate_request(request)
+        if validation_error is not None:
+            raise ValueError(validation_error)
 
         pair = (request.source_runtime_id, request.target_runtime_id)
         with self._response_permissions_lock:
@@ -236,14 +245,28 @@ class InteractionGateway:
                 response_result=None,
                 response_payload=None,
                 request_snapshot_hash=request_snapshot_hash,
+                edge_context=request_result.context,
+                lineage=(str(request_result.event.get("event_id")),),
             )
 
         # Execute only after Sentinel allows the request.
         try:
-            response = self._executor.execute(
-                request.target_runtime_id,
-                safe_payload,
-            )
+            if hasattr(self._executor, "issue_execution_token") and hasattr(
+                self._executor, "execute_authorized"
+            ):
+                token = self._executor.issue_execution_token(
+                    request.target_runtime_id, purpose="gateway"
+                )
+                response = self._executor.execute_authorized(
+                    request.target_runtime_id,
+                    safe_payload,
+                    execution_token=token,
+                )
+            else:
+                response = self._executor.execute(
+                    request.target_runtime_id,
+                    safe_payload,
+                )
         except TimeoutError as exc:
             self._record_failure(
                 request_with_hash,
@@ -323,6 +346,7 @@ class InteractionGateway:
                 raise
 
         # Second security checkpoint: receiver -> original sender.
+        root_event_id = request.root_event_id or request.request_id
         response_request = EdgeRequest(
             request_id=f"{request.request_id}:response",
             trace_id=request.trace_id,
@@ -334,23 +358,55 @@ class InteractionGateway:
             resource_id=request.resource_id,
             payload_hash=response_transport_hash,
             protocol_version=request.protocol_version,
+            parent_event_id=request.request_id,
+            root_event_id=root_event_id,
+            attempt=request.attempt,
         )
+        edge_secret = getattr(self._edge, "_sender_auth_secret", None)
+        if edge_secret is not None:
+            response_request.sender_token = compute_sender_token(
+                response_request, edge_secret
+            )
 
         response_result = self._edge.handle(response_request)
+        lineage = (
+            str(request_result.event.get("event_id")),
+            str(response_result.event.get("event_id")),
+        )
 
         if response_result.decision != EdgeDecision.ALLOW:
+            denied_context = (
+                replace(
+                    request_result.context,
+                    communication_outcome="RESPONSE_DENIED",
+                )
+                if request_result.context is not None
+                else None
+            )
             return InteractionResult(
                 request_result=request_result,
                 response_result=response_result,
                 response_payload=None,
                 request_snapshot_hash=request_snapshot_hash,
                 response_snapshot_hash=response_snapshot_hash,
+                edge_context=denied_context,
+                lineage=lineage,
             )
 
+        completed_context = (
+            replace(
+                request_result.context,
+                communication_outcome="COMPLETED",
+            )
+            if request_result.context is not None
+            else None
+        )
         return InteractionResult(
             request_result=request_result,
             response_result=response_result,
             response_payload=deepcopy(response),
             request_snapshot_hash=request_snapshot_hash,
             response_snapshot_hash=response_snapshot_hash,
+            edge_context=completed_context,
+            lineage=lineage,
         )

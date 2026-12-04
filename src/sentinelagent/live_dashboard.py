@@ -52,6 +52,8 @@ class LiveDashboardSnapshotProvider:
         *,
         event_stream: Any | None = None,
         audit_provider: AuditProvider | None = None,
+        coordination_store: Any | None = None,
+        kafka_status_provider: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
         if not callable(getattr(pipeline, "snapshot", None)):
             raise TypeError("pipeline must provide snapshot()")
@@ -80,6 +82,8 @@ class LiveDashboardSnapshotProvider:
             else getattr(pipeline, "event_stream", None)
         )
         self.audit_provider = audit_provider
+        self.coordination_store = coordination_store
+        self.kafka_status_provider = kafka_status_provider
 
     def __call__(self) -> dict[str, Any]:
         """Return a current dashboard snapshot; do not mutate pipeline state."""
@@ -195,15 +199,46 @@ class LiveDashboardSnapshotProvider:
             queue_state = {"available": True, "pending_events": int(size_method())}
 
         collusion = _json_safe(pipeline_state.get("collusion_assessment", {}))
+        risk_5d = _json_safe(pipeline_state.get("risk_assessments", {}))
+        collusion_alerts: list[dict[str, Any]] = []
+        if isinstance(collusion, dict) and collusion.get("state") in {"HIGH_RISK", "COLLUSION"}:
+            collusion_alerts.append({"source": "collusion_assessor", **collusion})
+        if isinstance(risk_5d, dict):
+            for agent_id, assessment in risk_5d.items():
+                if isinstance(assessment, dict) and assessment.get("classification") == "COLLUSIVE":
+                    collusion_alerts.append({"source": "risk_engine", **assessment})
+
+        worker_health: dict[str, Any] = {"configured": False, "workers": []}
+        if self.coordination_store is not None:
+            worker_health = {
+                "configured": True,
+                "workers": _json_safe(self.coordination_store.list_workers()),
+                "queue_counts": _json_safe(self.coordination_store.queue_counts()),
+            }
+
+        kafka_status: dict[str, Any] = {"configured": False}
+        if self.kafka_status_provider is not None:
+            kafka_status = _json_safe(self.kafka_status_provider())
+
+        recovery_state = _json_safe(pipeline_state.get("recovery_results", {}))
+        active_agents = [
+            agent for agent in agents if agent["status"] == AgentStatus.ACTIVE.value
+        ]
         return {
             "status": "ok",
             "captured_at": captured_at,
             "metrics": _json_safe(self.pipeline.metrics_snapshot()),
             "agent_status": agents,
+            "registered_agents": [agent["runtime_agent_id"] for agent in agents],
+            "active_agents": active_agents,
+            "quarantined_agents": quarantined_agents,
             "risk_state": {
                 "runtime_risk_assessments": risk_assessments,
                 "collusion_assessment": collusion,
+                "risk_assessments": risk_5d,
             },
+            "collusion_alerts": collusion_alerts,
+            "policy_decisions": policy_decisions,
             "suspicious_activity": suspicious_activity,
             "security_events": security_events,
             "interaction_relationships": _json_safe(
@@ -211,9 +246,10 @@ class LiveDashboardSnapshotProvider:
             ),
             "quarantine_events": quarantined_agents,
             "replacement_events": replacement_relations,
-            "recovery_state": _json_safe(
-                pipeline_state.get("recovery_results", {})
-            ),
+            "recovery_state": recovery_state,
+            "recovery_history": list(recovery_state.values()) if isinstance(recovery_state, dict) else [],
+            "worker_health": worker_health,
+            "kafka_status": kafka_status,
             "audit_trail": audit_trail,
             "audit_trail_configured": self.audit_provider is not None,
             "event_queue": queue_state,

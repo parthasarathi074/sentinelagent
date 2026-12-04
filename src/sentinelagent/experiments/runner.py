@@ -36,6 +36,12 @@ class ExperimentRunResult:
     pipeline_metrics: dict[str, int | float | None]
     final_queue_size: int
     batch_results: list[dict[str, Any]]
+    detection_latency_seconds: float | None = None
+    processing_latency_p50_ms: float | None = None
+    processing_latency_p95_ms: float | None = None
+    quarantine_recovery_seconds: float | None = None
+    worker_utilization: float | None = None
+    risk_classifications: dict[str, int] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -186,9 +192,19 @@ def run_scenario(
 
         enforcement_outcomes: dict[str, int] = {}
         recovery_outcomes: dict[str, int] = {}
+        risk_classifications: dict[str, int] = {"NORMAL": 0, "SUSPICIOUS": 0, "COLLUSIVE": 0}
         detected_runtimes: set[str] = set()
+        batch_durations: list[float] = []
+        detection_latency_seconds: float | None = None
+        quarantine_recovery_seconds: float | None = None
 
-        for batch_result in batch_results:
+        for batch_index, batch_result in enumerate(batch_results):
+            batch_elapsed = float(
+                batch_result.get("processing_duration_seconds")
+                or (elapsed / max(1, len(batch_results)))
+            )
+            batch_durations.append(batch_elapsed)
+
             assessments = batch_result.get(
                 "cross_batch_risk_assessments", {}
             )
@@ -198,6 +214,20 @@ def run_scenario(
                         risk_level = assessment.get("risk_level")
                         if risk_level in ("MEDIUM", "HIGH"):
                             detected_runtimes.add(runtime_id)
+                            if detection_latency_seconds is None:
+                                detection_latency_seconds = (batch_index + 1) * batch_elapsed
+
+            risk_5d = batch_result.get("risk_assessments", {})
+            if isinstance(risk_5d, dict):
+                for runtime_id, assessment in risk_5d.items():
+                    if isinstance(assessment, dict):
+                        cls_label = str(assessment.get("classification", "NORMAL"))
+                        if cls_label in risk_classifications:
+                            risk_classifications[cls_label] += 1
+                        if cls_label in ("SUSPICIOUS", "COLLUSIVE"):
+                            detected_runtimes.add(runtime_id)
+                            if detection_latency_seconds is None:
+                                detection_latency_seconds = (batch_index + 1) * batch_elapsed
 
             actions = batch_result.get("enforced_actions", {})
             if isinstance(actions, dict):
@@ -215,6 +245,8 @@ def run_scenario(
                         recovery_outcomes[state] = (
                             recovery_outcomes.get(state, 0) + 1
                         )
+                        if state == "RECOVERED" and quarantine_recovery_seconds is None:
+                            quarantine_recovery_seconds = (batch_index + 1) * batch_elapsed
 
         # Include registry-level recovery state from the final snapshot.
         if not recovery_outcomes:
@@ -226,6 +258,21 @@ def run_scenario(
                         recovery_outcomes[state] = (
                             recovery_outcomes.get(state, 0) + 1
                         )
+
+        sorted_durations = sorted(batch_durations)
+        p50_ms = (
+            sorted_durations[len(sorted_durations) // 2] * 1000.0
+            if sorted_durations
+            else None
+        )
+        p95_idx = min(len(sorted_durations) - 1, int(len(sorted_durations) * 0.95))
+        p95_ms = sorted_durations[p95_idx] * 1000.0 if sorted_durations else None
+        last_dur = metrics.get("last_batch_duration_seconds")
+        worker_util = (
+            min(1.0, (float(last_dur) * len(batch_results)) / elapsed)
+            if elapsed > 0 and isinstance(last_dur, (int, float))
+            else None
+        )
 
         return ExperimentRunResult(
             scenario_id=workload[0].scenario_id,
@@ -250,6 +297,12 @@ def run_scenario(
             pipeline_metrics=metrics,
             final_queue_size=pipeline.event_stream.size(),
             batch_results=batch_results,
+            detection_latency_seconds=detection_latency_seconds,
+            processing_latency_p50_ms=p50_ms,
+            processing_latency_p95_ms=p95_ms,
+            quarantine_recovery_seconds=quarantine_recovery_seconds,
+            worker_utilization=worker_util,
+            risk_classifications=risk_classifications,
         )
 
     finally:

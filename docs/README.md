@@ -1,38 +1,30 @@
 # SentinelAgent Documentation
 
-This directory contains architecture, implementation, runtime, deployment, and requirements documentation for SentinelAgent.
+This directory contains architecture, implementation, security, detection, testing, deployment, and requirements documentation for SentinelAgent.
 
-SentinelAgent is a prototype security framework for multi-agent data pipelines. Documentation distinguishes current prototype capabilities from optional integrations and future production requirements.
+## Overview & Status
 
-## Getting started
+- [Main README](../README.md) – Project overview, capabilities, quickstart, and development commands.
+- [Implementation Status](IMPLEMENTATION_STATUS.md) – Stage-by-stage completion status, verified checks, and requirements-to-code mapping.
+- [Architecture](ARCHITECTURE.md) – Target and implemented system architecture, data flow, and backend modes.
+- [Known Limitations](KNOWN_LIMITATIONS.md) – Honest scope boundaries, unverified live-container items, and synthetic benchmark caveats.
 
-- [Main README](../README.md) – Project overview, capabilities, installation, and development commands.
-- [Contributing](../CONTRIBUTING.md) – Development setup, checks, and contribution guidelines.
+## Security, Schema & Detection
 
-## Architecture and event processing
-
-- [Event Stream Architecture](event-stream-architecture.md) – Event flow, event-stream implementations, micro-batch processing, and optional Kafka integration.
-- [Event Schema](event-schema.md) – Security event structure and fields.
+- [Security Model](SECURITY_MODEL.md) – Identity, gateway bypass prevention, replay guards, AES-GCM store, OPA fail-closed evaluation, and API auth.
+- [Detection Engine](DETECTION_ENGINE.md) – Five detection dimensions, FalkorDB graph model, and weighted `RiskEngine` (`NORMAL`/`SUSPICIOUS`/`COLLUSIVE`).
+- [Event Schema](EVENT_SCHEMA.md) & [Baseline Event Schema](event-schema.md) – Security event envelope, lineage (`parent_event_id`, `root_event_id`), and `LogicalEdgeContext`.
 - [Sentinel Edge Protocol](sentinel-edge-protocol.md) – Edge communication and security context.
 - [Agent Registry](agent-registry.md) – Runtime registration and lifecycle management.
 
-## Runtime and monitoring
+## Operations, Configuration & Testing
 
-- [Live Runtime](live-runtime.md) – Starting and using the local runtime.
-- [Live Dashboard Integration](live-dashboard-integration.md) – Dashboard data and integration details.
-- [Persistent Audit Trail](persistent-audit-trail.md) – Durable audit records, transactional event publishing, and lifecycle auditing.
-
-## Deployment and operations
-
-- [Production Deployment](production-deployment.md) – Current deployment boundaries, optional adapters, and production readiness requirements.
-- [Archive Retention](archive-retention.md) – Archive, restore, and retention behavior.
-
-## Requirements
-
+- [Configuration](CONFIGURATION.md) – Environment variables for LangGraph, Kafka, FalkorDB, OPA, workers, and API auth.
+- [Deployment](DEPLOYMENT.md) – Local PowerShell and Docker Compose startup, scaling, and troubleshooting.
+- [Testing](TESTING.md) – Test commands, test categories, and synthetic benchmark caveats.
+- [Event Stream Architecture](event-stream-architecture.md) – Event flow, micro-batch processing, and Kafka partitioning.
+- [Live Runtime](live-runtime.md) & [Audited Runtime Operations](audited-runtime-operations.md) – Local and audited runtime usage.
+- [Live Dashboard Integration](live-dashboard-integration.md) – Dashboard snapshot wiring.
+- [Persistent Audit Trail](persistent-audit-trail.md) – Hash-chained audit records and transactional outbox.
+- [Archive Retention](archive-retention.md) – Two-phase archive, restore, and retention purge.
 - [Project Requirements](requirements.md) – Functional, security, and non-functional requirements.
-
-## Implementation status
-
-The project includes prototype implementations for edge authorization, agent registration, event processing, persistent SQLite storage, audit history, batch analysis, risk assessment, policy enforcement, and recovery.
-
-Some integrations and distributed deployment capabilities remain optional or planned. Refer to the relevant architecture and deployment documents before assuming that a component is active in a running environment.

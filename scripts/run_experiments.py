@@ -44,6 +44,13 @@ def main() -> None:
                 "processing_batches": result.processing_batches,
                 "processing_seconds": result.processing_seconds,
                 "events_per_second": result.events_per_second,
+                "detection_latency_seconds": result.detection_latency_seconds,
+                "processing_latency_p50_ms": result.processing_latency_p50_ms,
+                "processing_latency_p95_ms": result.processing_latency_p95_ms,
+                "quarantine_recovery_seconds": result.quarantine_recovery_seconds,
+                "worker_utilization": result.worker_utilization,
+                "collusive_classifications": (result.risk_classifications or {}).get("COLLUSIVE", 0),
+                "suspicious_classifications": (result.risk_classifications or {}).get("SUSPICIOUS", 0),
                 **result.detection_metrics,
             })
 

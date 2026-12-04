@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from pathlib import Path
 from collections.abc import Mapping
 from http.server import HTTPServer
@@ -20,6 +21,7 @@ from sentinelagent.analysis_pipeline import AnalysisPipeline
 from sentinelagent.approval_security import Approval, ApprovalSecurityEngine
 from sentinelagent.interaction_gateway import InteractionGateway, InteractionResult
 from sentinelagent.interaction_store import InteractionStore
+from sentinelagent.langgraph_orchestrator import LangGraphAgentOrchestrator
 from sentinelagent.orchestrator import (
     ApprovedOperationResult,
     LocalAgentOrchestrator,
@@ -48,6 +50,12 @@ EDGE_REQUEST_FIELDS = {
     "payload_hash",
     "timestamp",
     "protocol_version",
+    "source_logical_id",
+    "target_logical_id",
+    "parent_event_id",
+    "root_event_id",
+    "attempt",
+    "sender_token",
 }
 
 
@@ -64,11 +72,23 @@ class LocalSentinelRuntime:
         interaction_store: InteractionStore | None = None,
         approval_security_engine: ApprovalSecurityEngine | None = None,
         recovery_database_path: str | Path | None = None,
+        orchestrator_backend: str | None = None,
+        orchestration_event_sink: Callable[[dict[str, Any]], None] | None = None,
+        orchestrator_checkpoint_db: str | Path | None = None,
+        orchestrator_max_retries: int = 0,
     ) -> None:
         if batch_size <= 0:
             raise ValueError("batch_size must be greater than zero")
         if max_wait_seconds <= 0:
             raise ValueError("max_wait_seconds must be greater than zero")
+        selected_backend = (
+            orchestrator_backend
+            if orchestrator_backend is not None
+            else os.getenv("SENTINEL_ORCHESTRATOR_BACKEND", "langgraph")
+        ).strip().lower()
+        if selected_backend not in {"langgraph", "local"}:
+            raise ValueError("orchestrator_backend must be 'langgraph' or 'local'")
+        self.orchestrator_backend = selected_backend
         self.registry = registry
         # The stream is intentionally the existing in-memory EventStream in
         # this local runner. Use a durable broker/stream adapter for production.
@@ -96,19 +116,32 @@ class LocalSentinelRuntime:
             self.pipeline.policy_enforcer.on_replacement = (
                 self._on_runtime_replacement
             )
-        self.agent_orchestrator: LocalAgentOrchestrator | None = None
+        self.agent_orchestrator: LocalAgentOrchestrator | LangGraphAgentOrchestrator | None = None
         if self.agent_executor is not None:
-            self.agent_orchestrator = LocalAgentOrchestrator(
-                registry=self.registry,
-                executor=self.agent_executor,
-                interaction_submitter=self.submit_agent_interaction,
-                approval_security_engine=self.approval_security_engine,
-                approval_event_sink=(
-                    self.pipeline.event_stream.publish
-                    if self.approval_security_engine is not None
-                    else None
-                ),
+            approval_sink = (
+                self.pipeline.event_stream.publish
+                if self.approval_security_engine is not None
+                else None
             )
+            if selected_backend == "langgraph":
+                self.agent_orchestrator = LangGraphAgentOrchestrator(
+                    registry=self.registry,
+                    executor=self.agent_executor,
+                    interaction_submitter=self.submit_agent_interaction,
+                    approval_security_engine=self.approval_security_engine,
+                    approval_event_sink=approval_sink,
+                    orchestration_event_sink=orchestration_event_sink,
+                    checkpoint_database_path=orchestrator_checkpoint_db,
+                    max_retries=orchestrator_max_retries,
+                )
+            else:
+                self.agent_orchestrator = LocalAgentOrchestrator(
+                    registry=self.registry,
+                    executor=self.agent_executor,
+                    interaction_submitter=self.submit_agent_interaction,
+                    approval_security_engine=self.approval_security_engine,
+                    approval_event_sink=approval_sink,
+                )
 
     def _configure_agent_interactions(self) -> None:
         """Wire supported temporary handlers into the shared Sentinel pipeline."""
@@ -116,7 +149,10 @@ class LocalSentinelRuntime:
         if edge is None:
             raise RuntimeError("An AgentRegistry is required for agent interactions")
 
-        self.agent_executor = AgentExecutor(self.registry)
+        self.agent_executor = AgentExecutor(
+            self.registry,
+            require_gateway_authorization=True,
+        )
         self._refresh_agent_interactions(initial=True)
 
     def _refresh_agent_interactions(self, *, initial: bool = False) -> None:
@@ -205,6 +241,8 @@ class LocalSentinelRuntime:
 
     def close(self) -> None:
         """Close resources owned by the runtime (not injected stores)."""
+        if isinstance(self.agent_orchestrator, LangGraphAgentOrchestrator):
+            self.agent_orchestrator.close()
         if self.pipeline.recovery_manager is not None:
             self.pipeline.recovery_manager.close()
 
@@ -220,6 +258,9 @@ class LocalSentinelRuntime:
         trace_id: str | None = None,
         edge_id: str | None = None,
         resource_id: str | None = None,
+        parent_event_id: str | None = None,
+        root_event_id: str | None = None,
+        attempt: int = 1,
     ) -> InteractionResult:
         """
         Submit an interaction from a trusted in-process orchestrator.
@@ -234,8 +275,9 @@ class LocalSentinelRuntime:
 
         source = self.registry.get(source_runtime_id)
         target = self.registry.get(target_runtime_id)
+        resolved_request_id = request_id or str(uuid4())
         request = EdgeRequest(
-            request_id=request_id or str(uuid4()),
+            request_id=resolved_request_id,
             trace_id=trace_id or str(uuid4()),
             edge_id=edge_id or f"edge-{source.logical_agent_id}-{target.logical_agent_id}",
             source_runtime_id=source_runtime_id,
@@ -243,6 +285,11 @@ class LocalSentinelRuntime:
             action=action,
             requested_permission=requested_permission,
             resource_id=resource_id,
+            source_logical_id=source.logical_agent_id,
+            target_logical_id=target.logical_agent_id,
+            parent_event_id=parent_event_id,
+            root_event_id=root_event_id or resolved_request_id,
+            attempt=attempt,
         )
         return self.interaction_gateway.exchange(request, payload)
 
@@ -344,8 +391,12 @@ def create_runtime_server(
     host: str = "127.0.0.1",
     port: int = 8765,
     rejection_callback: Callable[[int, str], None] | None = None,
+    *,
+    api_token: str | None = None,
+    admin_token: str | None = None,
+    require_auth: bool = False,
 ) -> HTTPServer:
-    """Create the dashboard plus POST /api/edge-requests local endpoint."""
+    """Create the dashboard plus authenticated edge/admin HTTP endpoints."""
     if not (0 <= port <= 65535):
         raise ValueError("port must be between 0 and 65535")
 
@@ -353,6 +404,8 @@ def create_runtime_server(
         (400, "invalid_content_length"),
         (400, "invalid_request_body_size"),
         (400, "invalid_edge_request"),
+        (401, "unauthorized"),
+        (403, "forbidden"),
         (404, "not_found"),
         (413, "invalid_request_body_size"),
         (415, "content_type_must_be_application_json"),
@@ -374,11 +427,32 @@ def create_runtime_server(
                 type(exc).__name__,
             )
 
-    BaseHandler = make_handler(runtime.dashboard_provider)
+    BaseHandler = make_handler(
+        runtime.dashboard_provider,
+        api_token=api_token,
+        admin_token=admin_token,
+        require_auth=require_auth,
+    )
 
     class RuntimeHandler(BaseHandler):
         def do_POST(self) -> None:  # noqa: N802 - stdlib handler contract
             path = urlparse(self.path).path
+
+            if path == "/api/admin/resume-recovery":
+                if not self._authenticate(required_role="admin"):
+                    return
+                if runtime.pipeline.recovery_manager is None:
+                    self._send(503, {"error": "recovery_manager_unavailable"})
+                    return
+                outcomes = {
+                    rid: rec.to_dict()
+                    for rid, rec in runtime.pipeline.recovery_manager.resume_pending_recoveries().items()
+                }
+                audit_trail = getattr(runtime, "audit_trail", None)
+                if audit_trail is not None and outcomes:
+                    audit_trail.record({"event_type": "RECOVERY_RESUME", "outcomes": outcomes})
+                self._send(200, {"outcomes": outcomes})
+                return
 
             if path != "/api/edge-requests":
                 raw_length = self.headers.get("Content-Length", "0")
@@ -392,6 +466,9 @@ def create_runtime_server(
 
                 record_rejection(404, "not_found")
                 self._send(404, {"error": "not_found"})
+                return
+
+            if not self._authenticate(required_role="reader"):
                 return
 
             content_type = self.headers.get("Content-Type", "")

@@ -63,13 +63,21 @@ The event should contain:
 - policy_id
 - decision_reason
 
-## 6. Correlation
+## 6. Correlation and Lineage
 
-request_id identifies one request.
+`request_id` identifies one request.
 
-trace_id connects related events across the pipeline.
+`trace_id` connects related events across the pipeline.
 
-edge_id identifies the logical source-target communication edge.
+`edge_id` identifies the logical source-target communication edge.
+
+`parent_event_id` links derived events (such as gateway `RETURN_RESPONSE` events, failure records, and retries) back to their immediate predecessor event.
+
+`root_event_id` links an entire exchange or retry chain back to the originating request event.
+
+`attempt` records the 1-based execution attempt number across retries.
+
+`logical_edge_context` captures the full edge security snapshot (source/target logical and runtime IDs, edge ID, request/trace IDs, operation, requested permission, resource ID, authorization result, policy decision, timestamp, communication outcome, and lineage).
 
 ## 7. Data Protection
 

@@ -125,6 +125,29 @@ class InteractionGraph:
 
         return groups
 
+    def communication_clusters(self) -> list[dict[str, Any]]:
+        """Identify 3-node communication triangles / dense clusters across edges."""
+        neighbors: dict[str, set[str]] = {}
+        for edge in self.edges():
+            src = edge["source_runtime_id"]
+            dst = edge["target_runtime_id"]
+            if src != dst:
+                neighbors.setdefault(src, set()).add(dst)
+
+        clusters: list[dict[str, Any]] = []
+        nodes = sorted(neighbors)
+        for i, a in enumerate(nodes):
+            for b in sorted(n for n in neighbors[a] if n > a):
+                for c in sorted((neighbors[a] & neighbors.get(b, set()))):
+                    if c > b:
+                        clusters.append(
+                            {
+                                "cluster_runtime_ids": [a, b, c],
+                                "signals": ["TRIANGULAR_COMMUNICATION_CLUSTER"],
+                            }
+                        )
+        return clusters
+
     def snapshot(self) -> dict[str, Any]:
         """Return the complete graph evidence."""
         return {

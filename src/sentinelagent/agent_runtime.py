@@ -5,6 +5,7 @@ from collections.abc import Callable, Mapping
 from copy import deepcopy
 from threading import RLock
 from typing import Any
+from uuid import uuid4
 
 from .registry import AgentExecutionNotAllowedError, AgentRegistry
 
@@ -20,18 +21,65 @@ class AgentHandlerNotRegisteredError(RuntimeError):
     """Raised when no handler is registered for an agent runtime."""
 
 
+class GatewayBypassError(AgentExecutionNotAllowedError):
+    """Raised when an agent handler is invoked without gateway authorization."""
+
+
 class AgentExecutor:
     """Execute registered Python handlers using Sentinel registry identities.
 
     This component does not authorize agent-to-agent communication.
     Requests must be authorized by the Sentinel communication gateway
-    before the gateway invokes this executor.
+    before the gateway invokes this executor. When
+    ``require_gateway_authorization`` is enabled, direct unmediated calls to
+    ``execute()`` are rejected with ``GatewayBypassError``.
     """
 
-    def __init__(self, registry: AgentRegistry) -> None:
+    def __init__(
+        self,
+        registry: AgentRegistry,
+        *,
+        require_gateway_authorization: bool = False,
+    ) -> None:
         self._registry = registry
+        self._require_gateway_authorization = bool(require_gateway_authorization)
         self._handlers: dict[str, AgentHandler] = {}
+        self._execution_tokens: dict[str, tuple[str, str]] = {}
         self._lock = RLock()
+
+    def issue_execution_token(
+        self,
+        runtime_agent_id: str,
+        *,
+        purpose: str = "gateway",
+    ) -> str:
+        """Issue a single-use execution token for an authorized gateway or ingress hop."""
+        if not isinstance(runtime_agent_id, str) or not runtime_agent_id.strip():
+            raise ValueError("runtime_agent_id must be a non-empty string")
+        if not isinstance(purpose, str) or not purpose.strip():
+            raise ValueError("purpose must be a non-empty string")
+        token = uuid4().hex
+        with self._lock:
+            self._execution_tokens[token] = (runtime_agent_id, purpose)
+        return token
+
+    def execute_authorized(
+        self,
+        runtime_agent_id: str,
+        request_payload: Mapping[str, Any],
+        *,
+        execution_token: str,
+    ) -> dict[str, Any]:
+        """Execute a handler only after validating and consuming an authorization token."""
+        if not isinstance(execution_token, str) or not execution_token.strip():
+            raise GatewayBypassError("Missing Sentinel gateway execution token")
+        with self._lock:
+            granted = self._execution_tokens.pop(execution_token, None)
+        if granted is None or granted[0] != runtime_agent_id:
+            raise GatewayBypassError(
+                f"Invalid or mismatched Sentinel execution token for {runtime_agent_id}"
+            )
+        return self._execute_internal(runtime_agent_id, request_payload)
 
     def register_handler(
         self,
@@ -70,6 +118,17 @@ class AgentExecutor:
         Handler exceptions are deliberately propagated so the interaction
         gateway can record failures without mistaking them for responses.
         """
+        if self._require_gateway_authorization:
+            raise GatewayBypassError(
+                "Direct agent execution bypassing the Sentinel gateway is prohibited"
+            )
+        return self._execute_internal(runtime_agent_id, request_payload)
+
+    def _execute_internal(
+        self,
+        runtime_agent_id: str,
+        request_payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
         if not isinstance(runtime_agent_id, str) or not runtime_agent_id.strip():
             raise ValueError("runtime_agent_id must be a non-empty string")
 

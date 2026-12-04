@@ -3,6 +3,9 @@ from typing import Any
 
 from sentinelagent.interaction_graph import InteractionGraph
 from sentinelagent.collusion import CollusionAssessor
+from sentinelagent.detection_engine import DetectionConfig, MultidimensionalDetectionEngine
+from sentinelagent.falkordb_graph import FalkorDBInteractionGraph
+from sentinelagent.risk_engine import RiskConfig, RiskEngine
 
 
 # Rejections caused by malformed/stale workflow context are recorded but
@@ -59,7 +62,27 @@ class AnalysisEngine:
     - runtime risk assessment
     """
 
-    def analyze(self, batch: list[Any]) -> dict[str, Any]:
+    def __init__(
+        self,
+        *,
+        detection_engine: MultidimensionalDetectionEngine | None = None,
+        risk_engine: RiskEngine | None = None,
+        detection_config: DetectionConfig | None = None,
+        risk_config: RiskConfig | None = None,
+        falkordb_graph: FalkorDBInteractionGraph | None = None,
+    ) -> None:
+        self.detection_engine = detection_engine or MultidimensionalDetectionEngine(
+            config=detection_config,
+            falkordb_graph=falkordb_graph,
+        )
+        self.risk_engine = risk_engine or RiskEngine(config=risk_config)
+
+    def analyze(
+        self,
+        batch: list[Any],
+        *,
+        cumulative_interactions: dict[str, dict[str, int]] | None = None,
+    ) -> dict[str, Any]:
         """
         Analyze one completed event batch.
 
@@ -339,6 +362,21 @@ class AnalysisEngine:
                     suspicious_denials_by_issuer_subject
                 ),
             }
+
+        detection = self.detection_engine.analyze(
+            batch,
+            cumulative_interactions=cumulative_interactions,
+        )
+        risk_assessments = self.risk_engine.assess(
+            detection["dimension_results"],
+            [ev for ev in batch if isinstance(ev, dict)],
+        )
+        result["multidimensional_detection"] = detection["agents"]
+        result["graph_backend_status"] = detection["graph_backend_status"]
+        result["risk_assessments"] = {
+            agent_id: assessment.to_dict()
+            for agent_id, assessment in risk_assessments.items()
+        }
         return result
 
 

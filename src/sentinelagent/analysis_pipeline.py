@@ -6,8 +6,10 @@ from sentinelagent.analysis import AnalysisEngine
 from sentinelagent.batch_worker import BatchWorker
 from sentinelagent.collusion import CollusionAssessor
 from sentinelagent.cross_batch import CrossBatchAnalyzer
+from sentinelagent.detection_engine import DetectionConfig
 from sentinelagent.edge import SentinelEdge
 from sentinelagent.event_stream import EventStream
+from sentinelagent.falkordb_graph import FalkorDBInteractionGraph
 from sentinelagent.metrics import Metrics
 from sentinelagent.micro_batch import MicroBatchProcessor
 from sentinelagent.models import EdgeRequest, EdgeResult
@@ -15,6 +17,7 @@ from sentinelagent.policy import PolicyEngine
 from sentinelagent.policy_enforcer import PolicyEnforcer
 from sentinelagent.recovery import PipelineRecoveryManager
 from sentinelagent.registry import AgentRegistry
+from sentinelagent.risk_engine import RiskConfig
 
 
 logger = logging.getLogger(__name__)
@@ -31,10 +34,18 @@ class AnalysisPipeline:
         batch_size: int = 100,
         max_wait_seconds: float = 1.0,
         recovery_database_path: str | Path | None = None,
+        falkordb_graph: FalkorDBInteractionGraph | None = None,
+        detection_config: DetectionConfig | None = None,
+        risk_config: RiskConfig | None = None,
+        policy_engine: Any | None = None,
     ) -> None:
-        self.analysis_engine = AnalysisEngine()
+        self.analysis_engine = AnalysisEngine(
+            detection_config=detection_config,
+            risk_config=risk_config,
+            falkordb_graph=falkordb_graph,
+        )
         self.cross_batch_analyzer = CrossBatchAnalyzer()
-        self.policy_engine = PolicyEngine()
+        self.policy_engine = policy_engine if policy_engine is not None else PolicyEngine()
         self.registry = registry
         self.metrics = Metrics()
         self.policy_enforcer = (
@@ -63,6 +74,7 @@ class AnalysisPipeline:
             else None
         )
         self._last_ingested_result: dict[str, Any] | None = None
+        self._latest_risk_assessments: dict[str, Any] = {}
         self.micro_batch_processor = MicroBatchProcessor(
             event_stream=self.event_stream,
             batch_size=batch_size,
@@ -114,6 +126,8 @@ class AnalysisPipeline:
             analysis_result,
             batch_id=batch_id,
         )
+        if isinstance(analysis_result.get("risk_assessments"), dict):
+            self._latest_risk_assessments.update(analysis_result["risk_assessments"])
 
         cross_batch_snapshot = self.cross_batch_analyzer.snapshot()
         cross_batch_risk_assessments = cross_batch_snapshot.get(
@@ -263,6 +277,7 @@ class AnalysisPipeline:
         snapshot["collusion_assessment"] = CollusionAssessor().assess(
             snapshot.get("runtime_target_interactions", {})
         )
+        snapshot["risk_assessments"] = dict(self._latest_risk_assessments)
 
         policy_decisions = self.policy_engine.evaluate(
             snapshot.get("runtime_risk_assessments", {})

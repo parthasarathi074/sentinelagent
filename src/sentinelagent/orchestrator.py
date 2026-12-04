@@ -129,10 +129,22 @@ class LocalAgentOrchestrator:
         ingest_agent = self._active_agent_for_role("ingest")
         validator_agent = self._active_agent_for_role("validator")
 
-        ingest_result = self._executor.execute(
-            ingest_agent.runtime_agent_id,
-            {"message": message},
-        )
+        if hasattr(self._executor, "issue_execution_token") and hasattr(
+            self._executor, "execute_authorized"
+        ):
+            ingress_token = self._executor.issue_execution_token(
+                ingest_agent.runtime_agent_id, purpose="trusted_ingress"
+            )
+            ingest_result = self._executor.execute_authorized(
+                ingest_agent.runtime_agent_id,
+                {"message": message},
+                execution_token=ingress_token,
+            )
+        else:
+            ingest_result = self._executor.execute(
+                ingest_agent.runtime_agent_id,
+                {"message": message},
+            )
 
         if ingest_result.get("status") != "INGESTED":
             return MessageWorkflowResult(

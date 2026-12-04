@@ -7,6 +7,7 @@ class PolicyAction(str, Enum):
     MONITOR = "MONITOR"
     MARK_SUSPICIOUS = "MARK_SUSPICIOUS"
     QUARANTINE = "QUARANTINE"
+    DENY = "DENY"
 
 
 @dataclass(frozen=True)

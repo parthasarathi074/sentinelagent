@@ -1,7 +1,7 @@
 {
   "experiment": {
     "name": "sentinelagent_security_experiments",
-    "version": "1.0",
+    "version": "1.1",
     "random_seed": 42,
     "agent_count": 5,
     "repetitions": 5
@@ -9,7 +9,10 @@
   "scenarios": [
     "normal_operation",
     "unauthorized_access",
-    "coordinated_false_approval"
+    "coordinated_false_approval",
+    "data_poisoning_propagation",
+    "suspicious_communication",
+    "low_intensity_coordination"
   ],
   "execution": {
     "batch_size": 10,
@@ -18,6 +21,6 @@
   "outputs": {
     "directory": "experiment_results",
     "formats": ["csv", "json"],
-    "charts": true
+    "charts": false
   }
 }
