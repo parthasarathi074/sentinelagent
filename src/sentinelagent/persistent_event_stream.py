@@ -63,7 +63,10 @@ class PersistentEventStream:
 
             self._connection = audit_trail._connection
         else:
-            self._connection = sqlite3.connect(self.database_path)
+            self._connection = sqlite3.connect(
+                self.database_path,
+                check_same_thread=False,
+            )
 
         self._connection.row_factory = sqlite3.Row
         self._connection.execute("PRAGMA foreign_keys = ON")

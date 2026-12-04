@@ -282,7 +282,10 @@ class OPAPolicyEngine:
         decisions: dict[str, PolicyDecision] = {}
         rich_map = risk_assessments_5d or {}
 
-        for runtime_id, assessment in runtime_risk_assessments.items():
+        for runtime_id in sorted(set(runtime_risk_assessments) | set(rich_map)):
+            assessment = runtime_risk_assessments.get(runtime_id)
+            if assessment is None:
+                assessment = {"risk_score": 0, "risk_level": "LOW", "reasons": []}
             if not isinstance(runtime_id, str) or not runtime_id.strip():
                 continue
             if not isinstance(assessment, dict):

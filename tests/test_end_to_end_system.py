@@ -351,3 +351,327 @@ def test_benchmark_all_six_scenarios_and_extended_metrics():
         assert res.processing_latency_p95_ms is not None
         assert res.risk_classifications is not None
         assert sum(res.risk_classifications.values()) >= 1
+
+
+def test_wired_runtime_automatic_kafka_multiprocess_worker_opa_recovery_and_snapshot_cache(tmp_path: Path):
+    import os
+    import subprocess
+    import time
+
+    opa_calls = {"count": 0}
+
+    class CountingOPAHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            opa_calls["count"] += 1
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            inp = body.get("input", {})
+            if inp.get("risk_classification") == "COLLUSIVE" or inp.get("risk_score", 0) >= 50:
+                res = {"action": "QUARANTINE", "allowed": False, "reasons": ["OPA_E2E_QUARANTINE"]}
+            elif inp.get("risk_classification") == "SUSPICIOUS" or inp.get("risk_score", 0) >= 20:
+                res = {"action": "MARK_SUSPICIOUS", "allowed": True, "reasons": ["OPA_E2E_SUSPICIOUS"]}
+            else:
+                res = {"action": "MONITOR", "allowed": True, "reasons": []}
+            encoded = json.dumps({"result": res}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def log_message(self, fmt, *args):
+            return
+
+    opa_server = HTTPServer(("127.0.0.1", 0), CountingOPAHandler)
+    opa_thread = threading.Thread(target=lambda: opa_server.serve_forever(poll_interval=0.01), daemon=True)
+    opa_thread.start()
+    opa_url = f"http://127.0.0.1:{opa_server.server_address[1]}"
+
+    registry = AgentRegistry(database_path=tmp_path / "registry.sqlite3")
+    audit = PersistentAuditTrail(tmp_path / "audit.sqlite3")
+    store = InteractionStore(
+        tmp_path / "interactions.sqlite3",
+        encryption_key=bytes(range(32)),
+        key_id="wired-key-v1",
+    )
+    coord_db_path = tmp_path / "coordination.sqlite3"
+    coord_store = SharedCoordinationStore(coord_db_path)
+    seed_missing_agents(registry, ROOT / "config" / "local-agents.example.json")
+    registry.register(
+        AgentRecord(
+            logical_agent_id="agent-C",
+            runtime_agent_id="runtime-C-001",
+            role="processor",
+            version="1.0",
+            permissions={"message:send", "data:write"},
+            allowed_targets={"agent-B", "agent-A"},
+            credentials_reference="cred-C-001",
+        )
+    )
+    registry.activate("runtime-C-001")
+
+    # Simulated Kafka broker forwarding published local events back out of consumer intake
+    published_msgs: list[tuple[bytes, bytes]] = []
+    consumed_msgs: list[tuple[bytes, bytes]] = []
+
+    class BidirectionalProducer:
+        def produce(self, topic, key, value, callback):
+            published_msgs.append((key, value))
+            consumed_msgs.append((key, value))
+            callback(None, None)
+
+        def poll(self, timeout):
+            return 0
+
+        def flush(self, timeout):
+            return 0
+
+    class Msg:
+        def __init__(self, k, v):
+            self._k, self._v = k, v
+
+        def error(self):
+            return None
+
+        def key(self):
+            return self._k
+
+        def value(self):
+            return self._v
+
+    class BidirectionalConsumer:
+        def __init__(self):
+            self.idx = 0
+
+        def subscribe(self, topics):
+            pass
+
+        def poll(self, timeout):
+            if self.idx >= len(consumed_msgs):
+                return None
+            k, v = consumed_msgs[self.idx]
+            self.idx += 1
+            return Msg(k, v)
+
+        def commit(self, **kwargs):
+            return None
+
+        def close(self):
+            pass
+
+    publisher = KafkaEventPublisher("localhost:9092", "sentinel.events", producer=BidirectionalProducer())
+    consumer = KafkaEventConsumer("localhost:9092", "wired-group", "sentinel.events", consumer=BidirectionalConsumer())
+    opa_engine = OPAPolicyEngine(OPAConfig(url=opa_url), registry=registry, audit_sink=audit.record)
+
+    runtime = AuditedLocalSentinelRuntime(
+        registry,
+        audit,
+        interaction_store=store,
+        policy_engine=opa_engine,
+        coordination_store=coord_store,
+        dispatch_to_workers=True,
+        kafka_publisher=publisher,
+        kafka_consumer=consumer,
+        batch_size=10,
+        max_wait_seconds=60.0,
+    )
+    api_server = create_runtime_server(
+        runtime,
+        port=0,
+        api_token="wired-reader",
+        admin_token="wired-admin",
+    )
+    api_thread = threading.Thread(target=lambda: api_server.serve_forever(poll_interval=0.01), daemon=True)
+    api_thread.start()
+    base_url = f"http://127.0.0.1:{api_server.server_address[1]}"
+
+    try:
+        # 1. Submit HTTP edge requests through live authenticated POST /api/edge-requests
+        base_ts = datetime(2026, 12, 4, 18, 0, 0, tzinfo=timezone.utc)
+        for idx in range(5):
+            for src, logical_src, edge in (
+                ("runtime-A-001", "agent-A", "edge-agent-A-agent-B"),
+                ("runtime-C-001", "agent-C", "edge-agent-C-agent-B"),
+            ):
+                with _http_json(
+                    base_url + "/api/edge-requests",
+                    method="POST",
+                    token="wired-reader",
+                    payload={
+                        "request_id": f"wired-req-{src}-{idx}",
+                        "trace_id": "wired-trace-1",
+                        "edge_id": edge,
+                        "source_runtime_id": src,
+                        "target_runtime_id": "runtime-B-001",
+                        "source_logical_id": logical_src,
+                        "target_logical_id": "agent-B",
+                        "action": "MODIFY_DATA",
+                        "requested_permission": "data:write",
+                        "resource_id": "shared-res-wired",
+                        "timestamp": (base_ts + timedelta(milliseconds=idx * 100)).isoformat(),
+                    },
+                ) as post_resp:
+                    assert post_resp.status == 202
+
+        assert len(published_msgs) == 10
+        assert coord_store.queue_counts()["pending"] == 10
+
+        # 2. Spawn a real OS subprocess worker sharing coordination.sqlite3
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts" / "run_worker.py"),
+                "--worker-id",
+                "subproc-wired-worker",
+                "--coordination-db",
+                str(coord_db_path),
+                "--batch-size",
+                "10",
+                "--once",
+            ],
+            env={**os.environ, "FALKORDB_HOST": ""},
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert coord_store.queue_counts()["completed"] == 10
+        assert len(coord_store.list_pending_coordinator_results()) >= 1
+
+        # 3. Coordinator server loop picks up worker analysis, runs OPA -> Quarantine -> Recovery
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if not coord_store.list_pending_coordinator_results():
+                break
+            time.sleep(0.05)
+
+        assert coord_store.list_pending_coordinator_results() == []
+        assert registry.get("runtime-A-001").status == AgentStatus.QUARANTINED
+        active_a = registry.get_active_runtime("agent-A")
+        assert active_a is not None
+        assert active_a.replacement_for == "runtime-A-001"
+
+        # 4. Read-only GET /api/snapshot & /api/workers reuse cached OPA decisions without extra OPA POSTs
+        opa_count_before_snapshot = opa_calls["count"]
+        with _http_json(base_url + "/api/snapshot", token="wired-reader") as snap_resp:
+            snap = json.load(snap_resp)
+        with _http_json(base_url + "/api/workers", token="wired-reader") as work_resp:
+            workers_body = json.load(work_resp)
+        assert opa_calls["count"] == opa_count_before_snapshot
+        assert snap["kafka_status"]["published"] == 10
+        assert workers_body["worker_health"]["workers"][0]["worker_id"] == "subproc-wired-worker"
+        assert len(snap["recovery_history"]) >= 1
+        assert audit.verify_integrity()
+    finally:
+        api_server.shutdown()
+        api_server.server_close()
+        api_thread.join(timeout=2)
+        opa_server.shutdown()
+        opa_server.server_close()
+        opa_thread.join(timeout=2)
+        consumer.close()
+        runtime.close()
+        coord_store.close()
+        store.close()
+        audit.close()
+        registry.close()
+
+
+def test_compose_manifest_is_valid_yaml_and_cli_runtime_boots_with_env_wiring(tmp_path: Path):
+    import os
+    import socket
+    import subprocess
+    import time
+    import yaml
+
+    compose_data = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    assert "services" in compose_data
+    assert {
+        "kafka",
+        "falkordb",
+        "opa",
+        "sentinel-coordinator",
+        "sentinel-worker",
+    }.issubset(set(compose_data["services"]))
+
+    # Find a free loopback port for CLI subprocess test
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    state_dir = tmp_path / "cli-state"
+    env = {
+        **os.environ,
+        "NO_PROXY": "127.0.0.1,localhost",
+        "KAFKA_BOOTSTRAP_SERVERS": "",
+        "FALKORDB_HOST": "",
+        "OPA_URL": "",
+        "SENTINEL_API_TOKEN": "cli-reader-tok",
+        "SENTINEL_ADMIN_TOKEN": "cli-admin-tok",
+        "SENTINEL_COORDINATION_DB": str(state_dir / "coordination.sqlite3"),
+        "SENTINEL_WORKER_DISPATCH": "false",
+    }
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "run_audited_runtime.py"),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--state-dir",
+            str(state_dir),
+        ],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        deadline = time.monotonic() + 10.0
+        healthy = False
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                _, stderr = proc.communicate(timeout=2)
+                pytest.fail(f"CLI exited unexpectedly ({proc.returncode}): {stderr}")
+            try:
+                with _http_json(base_url + "/health") as resp:
+                    if resp.status == 200:
+                        healthy = True
+                        break
+            except Exception:
+                time.sleep(0.1)
+        assert healthy, "CLI HTTP server did not become healthy"
+
+        with pytest.raises(HTTPError) as unauth:
+            _http_json(base_url + "/api/snapshot")
+        assert unauth.value.code == 401
+
+        with _http_json(base_url + "/api/workers", token="cli-reader-tok") as resp:
+            workers_data = json.load(resp)
+        assert workers_data["worker_health"]["configured"] is True
+
+        with _http_json(
+            base_url + "/api/edge-requests",
+            method="POST",
+            token="cli-reader-tok",
+            payload={
+                "request_id": "cli-req-1",
+                "trace_id": "cli-trace-1",
+                "edge_id": "edge-agent-A-agent-B",
+                "source_runtime_id": "runtime-A-001",
+                "target_runtime_id": "runtime-B-001",
+                "action": "SEND_MESSAGE",
+                "requested_permission": "message:send",
+            },
+        ) as resp:
+            assert resp.status == 202
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)

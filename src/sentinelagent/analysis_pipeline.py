@@ -34,6 +34,8 @@ class AnalysisPipeline:
         batch_size: int = 100,
         max_wait_seconds: float = 1.0,
         recovery_database_path: str | Path | None = None,
+        edge_replay_database_path: str | Path | None = None,
+        edge_sender_auth_secret: bytes | None = None,
         falkordb_graph: FalkorDBInteractionGraph | None = None,
         detection_config: DetectionConfig | None = None,
         risk_config: RiskConfig | None = None,
@@ -69,12 +71,17 @@ class AnalysisPipeline:
             SentinelEdge(
                 registry=registry,
                 event_sink=self.event_stream.publish,
+                replay_database_path=edge_replay_database_path,
+                sender_auth_secret=edge_sender_auth_secret,
             )
             if registry is not None
             else None
         )
         self._last_ingested_result: dict[str, Any] | None = None
         self._latest_risk_assessments: dict[str, Any] = {}
+        self._latest_policy_decisions: dict[str, Any] = {}
+        self._latest_policy_decisions_batch_count: int = -1
+        self._latest_graph_backend_status: dict[str, Any] = {}
         self.micro_batch_processor = MicroBatchProcessor(
             event_stream=self.event_stream,
             batch_size=batch_size,
@@ -114,20 +121,21 @@ class AnalysisPipeline:
         )
         return self._last_ingested_result
 
-    def _handle_batch(
+    def _coordinate_analysis(
         self,
-        batch: list[Any],
+        analysis_result: dict[str, Any],
+        *,
         batch_id: str | None = None,
     ) -> dict[str, Any]:
-        """Analyze a batch, accumulate evidence, evaluate policy, and recover replacements."""
-        analysis_result = self.analysis_engine.analyze(batch)
-
+        """Accumulate cross-batch evidence, evaluate policy, enforce, and recover."""
         self.cross_batch_analyzer.process_batch(
             analysis_result,
             batch_id=batch_id,
         )
         if isinstance(analysis_result.get("risk_assessments"), dict):
             self._latest_risk_assessments.update(analysis_result["risk_assessments"])
+        if isinstance(analysis_result.get("graph_backend_status"), dict):
+            self._latest_graph_backend_status = dict(analysis_result["graph_backend_status"])
 
         cross_batch_snapshot = self.cross_batch_analyzer.snapshot()
         cross_batch_risk_assessments = cross_batch_snapshot.get(
@@ -149,6 +157,10 @@ class AnalysisPipeline:
         )
         policy_decisions = self.policy_engine.evaluate_analysis(
             policy_analysis_result
+        )
+        self._latest_policy_decisions = dict(policy_decisions)
+        self._latest_policy_decisions_batch_count = int(
+            cross_batch_snapshot.get("batches_processed", 0)
         )
 
         for runtime_agent_id, decision in policy_decisions.items():
@@ -236,6 +248,42 @@ class AnalysisPipeline:
 
         return analysis_result
 
+    def _handle_batch(
+        self,
+        batch: list[Any],
+        batch_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Analyze a batch, accumulate evidence, evaluate policy, and recover replacements."""
+        analysis_result = self.analysis_engine.analyze(batch)
+        return self._coordinate_analysis(analysis_result, batch_id=batch_id)
+
+    def apply_worker_analysis_result(
+        self,
+        analysis_result: dict[str, Any],
+        *,
+        batch_id: str,
+    ) -> dict[str, Any]:
+        """Apply a distributed worker's batch analysis through policy, enforcement, and recovery."""
+        if not isinstance(analysis_result, dict):
+            raise ValueError("analysis_result must be a dictionary")
+        result = self._coordinate_analysis(dict(analysis_result), batch_id=batch_id)
+        event_count = int(
+            result.get("event_count")
+            if isinstance(result.get("event_count"), int)
+            else len(result.get("event_ids", []))
+        )
+        if event_count > 0:
+            self.metrics.record_processed(event_count)
+        enforced_actions = result.get("enforced_actions", {})
+        if isinstance(enforced_actions, dict):
+            quarantined_count = sum(
+                1 for action in enforced_actions.values() if action == "QUARANTINE"
+            )
+            if quarantined_count:
+                self.metrics.record_quarantined(quarantined_count)
+        self._last_ingested_result = result
+        return result
+
     def process(
         self,
         batch: list[Any],
@@ -279,9 +327,16 @@ class AnalysisPipeline:
         )
         snapshot["risk_assessments"] = dict(self._latest_risk_assessments)
 
-        policy_decisions = self.policy_engine.evaluate(
-            snapshot.get("runtime_risk_assessments", {})
-        )
+        batches_processed = int(snapshot.get("batches_processed", 0))
+        if (
+            self._latest_policy_decisions
+            and self._latest_policy_decisions_batch_count == batches_processed
+        ):
+            policy_decisions = dict(self._latest_policy_decisions)
+        else:
+            policy_decisions = self.policy_engine.evaluate(
+                snapshot.get("runtime_risk_assessments", {})
+            )
         snapshot["policy_decisions"] = policy_decisions
         snapshot["policy_decisions_json"] = {
             runtime_id: decision.to_dict()

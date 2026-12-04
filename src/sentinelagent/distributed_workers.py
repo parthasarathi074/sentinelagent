@@ -21,6 +21,7 @@ from typing import Any
 from sentinelagent.analysis import AnalysisEngine
 from sentinelagent.batch_worker import BatchWorker
 from sentinelagent.collusion import CollusionAssessor
+from sentinelagent.falkordb_graph import FalkorDBInteractionGraph
 from sentinelagent.interaction_graph import InteractionGraph
 
 
@@ -203,6 +204,18 @@ class SharedCoordinationStore:
                     target_runtime_id TEXT NOT NULL,
                     interaction_count INTEGER NOT NULL,
                     PRIMARY KEY (source_runtime_id, target_runtime_id)
+                )
+                """
+            )
+            self._connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS distributed_batch_results (
+                    batch_id TEXT PRIMARY KEY,
+                    worker_id TEXT NOT NULL,
+                    edge_id TEXT NOT NULL,
+                    analysis_json TEXT NOT NULL,
+                    coordinator_applied INTEGER NOT NULL DEFAULT 0,
+                    processed_at REAL NOT NULL
                 )
                 """
             )
@@ -570,6 +583,8 @@ class SharedCoordinationStore:
         lease_token: str,
         batch_id: str,
         analysis_result: dict[str, Any] | None = None,
+        *,
+        edge_id: str = "default-edge",
     ) -> int:
         """Verify lease ownership and atomically complete events + merge cross-batch state."""
         now = float(self._clock())
@@ -617,9 +632,16 @@ class SharedCoordinationStore:
             )
 
             if analysis_result is not None:
-                fingerprint = hashlib.sha256(
-                    json.dumps(analysis_result, sort_keys=True, default=str).encode("utf-8")
-                ).hexdigest()
+                analysis_json = json.dumps(
+                    analysis_result,
+                    sort_keys=True,
+                    default=lambda obj: (
+                        obj.to_dict()
+                        if hasattr(obj, "to_dict") and callable(obj.to_dict)
+                        else (obj.value if hasattr(obj, "value") else str(obj))
+                    ),
+                )
+                fingerprint = hashlib.sha256(analysis_json.encode("utf-8")).hexdigest()
                 already = self._connection.execute(
                     "SELECT fingerprint FROM distributed_processed_batches WHERE batch_id = ?",
                     (batch_id,),
@@ -628,6 +650,14 @@ class SharedCoordinationStore:
                     self._connection.execute(
                         "INSERT INTO distributed_processed_batches VALUES (?, ?, ?, ?)",
                         (batch_id, worker_id, fingerprint, now),
+                    )
+                    self._connection.execute(
+                        """
+                        INSERT INTO distributed_batch_results
+                            (batch_id, worker_id, edge_id, analysis_json, coordinator_applied, processed_at)
+                        VALUES (?, ?, ?, ?, 0, ?)
+                        """,
+                        (batch_id, worker_id, edge_id, analysis_json, now),
                     )
                     interactions = analysis_result.get("runtime_target_interactions", {})
                     if isinstance(interactions, dict):
@@ -648,6 +678,43 @@ class SharedCoordinationStore:
                                         (src, dst, cnt),
                                     )
             return completed_count
+
+    def list_pending_coordinator_results(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        """Return worker-completed batch analyses not yet applied by the coordinator."""
+        if limit < 1:
+            raise ValueError("limit must be >= 1")
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT batch_id, worker_id, edge_id, analysis_json, processed_at
+                FROM distributed_batch_results
+                WHERE coordinator_applied = 0
+                ORDER BY processed_at ASC, batch_id ASC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            results.append(
+                {
+                    "batch_id": str(row["batch_id"]),
+                    "worker_id": str(row["worker_id"]),
+                    "edge_id": str(row["edge_id"]),
+                    "analysis_result": json.loads(str(row["analysis_json"])),
+                    "processed_at": float(row["processed_at"]),
+                }
+            )
+        return results
+
+    def mark_batch_coordinator_applied(self, batch_id: str) -> bool:
+        """Mark a worker batch analysis as applied by the coordinator."""
+        with self._transaction():
+            cursor = self._connection.execute(
+                "UPDATE distributed_batch_results SET coordinator_applied = 1 WHERE batch_id = ?",
+                (batch_id,),
+            )
+            return cursor.rowcount == 1
 
     def queue_counts(self) -> dict[str, int]:
         with self._lock:
@@ -701,6 +768,7 @@ class SentinelWorker:
         lease_seconds: float = 30.0,
         concurrency: int = 1,
         analysis_engine: AnalysisEngine | None = None,
+        falkordb_graph: FalkorDBInteractionGraph | None = None,
         batch_callback: Callable[[ClaimedBatch, dict[str, Any]], None] | None = None,
     ) -> None:
         if not isinstance(worker_id, str) or not worker_id.strip():
@@ -717,7 +785,7 @@ class SentinelWorker:
         self.batch_size = batch_size
         self.lease_seconds = lease_seconds
         self.concurrency = concurrency
-        self.analysis_engine = analysis_engine or AnalysisEngine()
+        self.analysis_engine = analysis_engine or AnalysisEngine(falkordb_graph=falkordb_graph)
         self.batch_callback = batch_callback
         self._stop_event = Event()
         self._batch_worker = BatchWorker(batch_handler=self._analyze_batch)
@@ -767,6 +835,7 @@ class SentinelWorker:
             claimed.lease_token,
             claimed.batch_id,
             analysis_result=analysis_result,
+            edge_id=claimed.edge_id,
         )
         return claimed
 

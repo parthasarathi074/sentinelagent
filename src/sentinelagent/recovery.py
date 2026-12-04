@@ -7,6 +7,7 @@ from copy import copy
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
+from threading import RLock
 
 from .models import AgentStatus, utc_now
 from .registry import AgentRegistry
@@ -84,11 +85,15 @@ class PipelineRecoveryManager:
         database_path: str | Path | None = None,
     ) -> None:
         self.registry = registry
+        self._lock = RLock()
         self._records: dict[str, RecoveryRecord] = {}
         self._connection: sqlite3.Connection | None = None
 
         if database_path is not None:
-            self._connection = sqlite3.connect(str(database_path))
+            self._connection = sqlite3.connect(
+                str(database_path),
+                check_same_thread=False,
+            )
             try:
                 self._connection.execute(
                     """
@@ -142,16 +147,17 @@ class PipelineRecoveryManager:
 
         payload = json.dumps(record.to_dict(), sort_keys=True)
 
-        with self._connection:
-            self._connection.execute(
-                """
-                INSERT INTO recovery_records (old_runtime_id, record_json)
-                VALUES (?, ?)
-                ON CONFLICT(old_runtime_id)
-                DO UPDATE SET record_json = excluded.record_json
-                """,
-                (record.old_runtime_id, payload),
-            )
+        with self._lock:
+            with self._connection:
+                self._connection.execute(
+                    """
+                    INSERT INTO recovery_records (old_runtime_id, record_json)
+                    VALUES (?, ?)
+                    ON CONFLICT(old_runtime_id)
+                    DO UPDATE SET record_json = excluded.record_json
+                    """,
+                    (record.old_runtime_id, payload),
+                )
 
     def _publish_record(self, record: RecoveryRecord) -> RecoveryRecord:
         """
@@ -184,9 +190,10 @@ class PipelineRecoveryManager:
 
     def close(self) -> None:
         """Close the optional persistent database connection."""
-        if self._connection is not None:
-            self._connection.close()
-            self._connection = None
+        with self._lock:
+            if self._connection is not None:
+                self._connection.close()
+                self._connection = None
 
     def __enter__(self) -> PipelineRecoveryManager:
         return self

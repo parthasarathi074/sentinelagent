@@ -18,6 +18,9 @@ $bytes = New-Object byte[] 32; [System.Security.Cryptography.RandomNumberGenerat
 
 ```powershell
 # Start Kafka, FalkorDB, OPA, Coordinator, and 2 Sentinel Workers
+# Coordinator runs with SENTINEL_WORKER_DISPATCH=true, OPA_URL=http://opa:8181,
+# FALKORDB_HOST=falkordb, and KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+# (Host clients connecting to Kafka from outside Docker use localhost:29092)
 docker compose up -d --build --scale sentinel-worker=2
 
 # Check container health

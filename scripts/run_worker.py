@@ -13,6 +13,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from sentinelagent.distributed_workers import SentinelWorker, SharedCoordinationStore  # noqa: E402
+from sentinelagent.falkordb_graph import (  # noqa: E402
+    FalkorDBConfig,
+    FalkorDBInteractionGraph,
+    FalkorDBUnavailableError,
+)
 
 
 def main() -> int:
@@ -27,25 +32,46 @@ def main() -> int:
     parser.add_argument("--lease-seconds", type=float, default=30.0)
     parser.add_argument("--concurrency", type=int, default=1)
     parser.add_argument("--poll-interval", type=float, default=0.2)
+    parser.add_argument(
+        "--enable-falkordb",
+        action="store_true",
+        default=bool(os.getenv("FALKORDB_HOST")),
+        help="Connect worker AnalysisEngine to FalkorDB using FALKORDB_* environment variables",
+    )
     parser.add_argument("--once", action="store_true", help="Drain available batches then exit")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     store = SharedCoordinationStore(args.coordination_db)
+    falkordb_graph: FalkorDBInteractionGraph | None = None
+    if args.enable_falkordb:
+        try:
+            falkordb_graph = FalkorDBInteractionGraph(FalkorDBConfig.from_env())
+            if falkordb_graph.health_check():
+                logging.info("Worker connected to FalkorDB graph=%s", falkordb_graph.config.graph_name)
+            else:
+                logging.warning("FalkorDB configured (%s:%d) but health check failed; continuing with query error capture", falkordb_graph.config.host, falkordb_graph.config.port)
+        except FalkorDBUnavailableError as exc:
+            logging.warning("FalkorDB client unavailable (%s); worker running without FalkorDB", exc)
+            falkordb_graph = None
+
     worker = SentinelWorker(
         args.worker_id,
         store,
         batch_size=args.batch_size,
         lease_seconds=args.lease_seconds,
         concurrency=args.concurrency,
+        falkordb_graph=falkordb_graph,
     )
     worker.start()
     try:
         if args.once:
+            store.reclaim_expired_leases()
             batches = worker.run_until_idle()
             print(json.dumps({"worker_id": args.worker_id, "batches_processed": batches}))
             return 0
         while True:
+            store.reclaim_expired_leases()
             batches = worker.run_until_idle()
             if batches == 0:
                 worker.heartbeat()
@@ -54,6 +80,8 @@ def main() -> int:
         logging.info("Worker shutdown requested")
     finally:
         worker.stop()
+        if falkordb_graph is not None:
+            falkordb_graph.close()
         store.close()
     return 0
 

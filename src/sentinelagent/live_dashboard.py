@@ -221,6 +221,12 @@ class LiveDashboardSnapshotProvider:
             kafka_status = _json_safe(self.kafka_status_provider())
 
         recovery_state = _json_safe(pipeline_state.get("recovery_results", {}))
+        graph_backend_status = _json_safe(
+            pipeline_state.get(
+                "graph_backend_status",
+                getattr(self.pipeline, "_latest_graph_backend_status", {}),
+            )
+        )
         active_agents = [
             agent for agent in agents if agent["status"] == AgentStatus.ACTIVE.value
         ]
@@ -250,6 +256,7 @@ class LiveDashboardSnapshotProvider:
             "recovery_history": list(recovery_state.values()) if isinstance(recovery_state, dict) else [],
             "worker_health": worker_health,
             "kafka_status": kafka_status,
+            "graph_backend_status": graph_backend_status,
             "audit_trail": audit_trail,
             "audit_trail_configured": self.audit_provider is not None,
             "event_queue": queue_state,

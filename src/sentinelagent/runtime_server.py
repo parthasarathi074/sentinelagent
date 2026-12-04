@@ -19,8 +19,12 @@ from uuid import uuid4
 from sentinelagent.agent_runtime import AgentExecutor
 from sentinelagent.analysis_pipeline import AnalysisPipeline
 from sentinelagent.approval_security import Approval, ApprovalSecurityEngine
+from sentinelagent.detection_engine import DetectionConfig
+from sentinelagent.distributed_workers import SharedCoordinationStore
+from sentinelagent.falkordb_graph import FalkorDBInteractionGraph
 from sentinelagent.interaction_gateway import InteractionGateway, InteractionResult
 from sentinelagent.interaction_store import InteractionStore
+from sentinelagent.kafka_adapter import KafkaDisconnectedError, KafkaEventConsumer, KafkaEventPublisher
 from sentinelagent.langgraph_orchestrator import LangGraphAgentOrchestrator
 from sentinelagent.orchestrator import (
     ApprovedOperationResult,
@@ -30,7 +34,9 @@ from sentinelagent.orchestrator import (
 from sentinelagent.dashboard import make_handler
 from sentinelagent.live_dashboard import LiveDashboardSnapshotProvider
 from sentinelagent.models import AgentStatus, EdgeRequest
+from sentinelagent.persistent_event_stream import PersistentEventStream
 from sentinelagent.registry import AgentRegistry
+from sentinelagent.risk_engine import RiskConfig
 from sentinelagent.temporary_agents import (
     TEMPORARY_AGENT_HANDLERS,
     TEMPORARY_AGENT_RESPONSE_PERMISSIONS,
@@ -72,10 +78,24 @@ class LocalSentinelRuntime:
         interaction_store: InteractionStore | None = None,
         approval_security_engine: ApprovalSecurityEngine | None = None,
         recovery_database_path: str | Path | None = None,
+        edge_replay_database_path: str | Path | None = None,
+        edge_sender_auth_secret: bytes | None = None,
         orchestrator_backend: str | None = None,
         orchestration_event_sink: Callable[[dict[str, Any]], None] | None = None,
         orchestrator_checkpoint_db: str | Path | None = None,
         orchestrator_max_retries: int = 0,
+        falkordb_graph: FalkorDBInteractionGraph | None = None,
+        detection_config: DetectionConfig | None = None,
+        risk_config: RiskConfig | None = None,
+        policy_engine: Any | None = None,
+        coordination_store: SharedCoordinationStore | None = None,
+        dispatch_to_workers: bool = False,
+        coordinator_id: str | None = None,
+        worker_heartbeat_ttl_seconds: float = 30.0,
+        kafka_publisher: KafkaEventPublisher | None = None,
+        kafka_consumer: KafkaEventConsumer | None = None,
+        kafka_status_provider: Callable[[], dict[str, Any]] | None = None,
+        audit_provider: Callable[[], list[dict[str, Any]]] | None = None,
     ) -> None:
         if batch_size <= 0:
             raise ValueError("batch_size must be greater than zero")
@@ -90,18 +110,43 @@ class LocalSentinelRuntime:
             raise ValueError("orchestrator_backend must be 'langgraph' or 'local'")
         self.orchestrator_backend = selected_backend
         self.registry = registry
-        # The stream is intentionally the existing in-memory EventStream in
-        # this local runner. Use a durable broker/stream adapter for production.
+        self.coordination_store = coordination_store
+        self.dispatch_to_workers = bool(dispatch_to_workers)
+        self._coordinator_id = coordinator_id or f"coordinator-{os.getpid()}"
+        self._worker_heartbeat_ttl_seconds = float(worker_heartbeat_ttl_seconds)
+        self.kafka_publisher = kafka_publisher
+        self.kafka_consumer = kafka_consumer
+        self._kafka_status: dict[str, Any] = {
+            "configured": bool(kafka_publisher is not None or kafka_consumer is not None),
+            "topic": getattr(kafka_publisher, "topic", None) or getattr(kafka_consumer, "topic", None),
+            "published": 0,
+            "consumed": 0,
+            "publish_errors": 0,
+            "consume_errors": 0,
+            "last_error": None,
+        }
+        self._custom_kafka_status_provider = kafka_status_provider
+
         self.pipeline = AnalysisPipeline(
             registry=registry,
             event_stream=event_stream,
             batch_size=batch_size,
             max_wait_seconds=max_wait_seconds,
             recovery_database_path=recovery_database_path,
+            edge_replay_database_path=edge_replay_database_path,
+            edge_sender_auth_secret=edge_sender_auth_secret,
+            falkordb_graph=falkordb_graph,
+            detection_config=detection_config,
+            risk_config=risk_config,
+            policy_engine=policy_engine,
         )
+        self._install_event_dispatch_hooks()
         self.dashboard_provider = LiveDashboardSnapshotProvider(
             self.pipeline,
             self.registry,
+            audit_provider=audit_provider,
+            coordination_store=self.coordination_store,
+            kafka_status_provider=self.kafka_status_snapshot,
         )
         self.interaction_store = interaction_store
         self.approval_security_engine = approval_security_engine
@@ -239,10 +284,53 @@ class LocalSentinelRuntime:
             raise RuntimeError("Replacement runtime is not ACTIVE")
         self._refresh_agent_interactions()
 
+    def kafka_status_snapshot(self) -> dict[str, Any]:
+        """Return live Kafka transport status and counters."""
+        if self._custom_kafka_status_provider is not None:
+            return dict(self._custom_kafka_status_provider())
+        return dict(self._kafka_status)
+
+    def _install_event_dispatch_hooks(self) -> None:
+        """Forward locally published security events to Kafka and worker coordination store."""
+        if self.kafka_publisher is None and not (
+            self.coordination_store is not None and self.dispatch_to_workers
+        ):
+            return
+        stream = self.pipeline.event_stream
+        original_publish = stream.publish
+        self._raw_stream_publish = original_publish
+
+        def hooked_publish(event: dict[str, Any], *args: Any, **kwargs: Any) -> Any:
+            sequence = original_publish(event, *args, **kwargs)
+            self._forward_local_event(event)
+            return sequence
+
+        stream.publish = hooked_publish
+        if self.pipeline.sentinel_edge is not None:
+            self.pipeline.sentinel_edge.event_sink = hooked_publish
+
+    def _forward_local_event(self, event: Any) -> None:
+        if not isinstance(event, dict):
+            return
+        if self.kafka_publisher is not None:
+            edge_id = event.get("edge_id") or "default-edge"
+            try:
+                self.kafka_publisher.publish(event, edge_id=str(edge_id))
+                self._kafka_status["published"] += 1
+                self._kafka_status["last_error"] = None
+            except Exception as exc:
+                self._kafka_status["publish_errors"] += 1
+                self._kafka_status["last_error"] = f"{type(exc).__name__}: {exc}"
+                logger.warning("kafka_publish_forward_failed error=%s", type(exc).__name__)
+        if self.coordination_store is not None and self.dispatch_to_workers:
+            self.coordination_store.enqueue_event(event)
+
     def close(self) -> None:
         """Close resources owned by the runtime (not injected stores)."""
         if isinstance(self.agent_orchestrator, LangGraphAgentOrchestrator):
             self.agent_orchestrator.close()
+        if self.pipeline.sentinel_edge is not None:
+            self.pipeline.sentinel_edge.close()
         if self.pipeline.recovery_manager is not None:
             self.pipeline.recovery_manager.close()
 
@@ -365,6 +453,81 @@ class LocalSentinelRuntime:
 
     def process_pending_events(self) -> dict[str, Any] | None:
         """Process at most one ready batch using the configured batch window."""
+        if self.coordination_store is not None:
+            coordinated = self.poll_distributed_coordination()
+            if coordinated is not None:
+                return coordinated
+            if self.dispatch_to_workers:
+                return None
+        return self.pipeline.process_pending_events()
+
+    def poll_distributed_coordination(self) -> dict[str, Any] | None:
+        """Maintain worker/lease health and apply completed worker batches to coordinator."""
+        store = self.coordination_store
+        if store is None:
+            return None
+        store.reclaim_expired_leases()
+        if self._worker_heartbeat_ttl_seconds > 0:
+            store.mark_stale_workers_unhealthy(self._worker_heartbeat_ttl_seconds)
+        token = store.acquire_coordinator_lease(self._coordinator_id)
+        if token is None:
+            return None
+
+        last_result: dict[str, Any] | None = None
+        for pending in store.list_pending_coordinator_results():
+            result = self.pipeline.apply_worker_analysis_result(
+                pending["analysis_result"],
+                batch_id=pending["batch_id"],
+            )
+            store.mark_batch_coordinator_applied(pending["batch_id"])
+            last_result = result
+        return last_result
+
+    def poll_kafka_intake(self, *, max_messages: int = 16) -> int:
+        """Consume available Kafka events into the durable stream / worker queue."""
+        if self.kafka_consumer is None:
+            return 0
+        raw_stream = self.pipeline.event_stream
+        raw_publish = getattr(self, "_raw_stream_publish", raw_stream.publish)
+        staged_events: list[dict[str, Any]] = []
+
+        class _CapturingStream:
+            def publish(self, event: dict[str, Any], *, receipt: Any = None) -> Any:
+                if isinstance(raw_stream, PersistentEventStream):
+                    res = raw_publish(event, receipt=receipt)
+                else:
+                    res = raw_publish(event)
+                staged_events.append(event)
+                return res
+
+        try:
+            staged = self.kafka_consumer.stage_batch(
+                _CapturingStream(),  # type: ignore[arg-type]
+                max_events=max_messages,
+                timeout=0.01,
+            )
+        except KafkaDisconnectedError as exc:
+            self._kafka_status["consume_errors"] += 1
+            self._kafka_status["last_error"] = f"{type(exc).__name__}: {exc}"
+            logger.warning("kafka_intake_transient_error error=%s", exc)
+            return 0
+
+        if staged:
+            self._kafka_status["consumed"] += staged
+            self._kafka_status["last_error"] = None
+            if self.coordination_store is not None and self.dispatch_to_workers:
+                for ev in staged_events:
+                    self.coordination_store.enqueue_event(ev)
+        return staged
+
+    def poll_background_integrations(self) -> dict[str, Any] | None:
+        """Run one non-blocking tick of Kafka intake, worker coordination, and analysis."""
+        self.poll_kafka_intake()
+        coordinated = self.poll_distributed_coordination()
+        if coordinated is not None:
+            return coordinated
+        if self.dispatch_to_workers and self.coordination_store is not None:
+            return None
         return self.pipeline.process_pending_events()
 
 
@@ -379,7 +542,7 @@ class _RuntimeHTTPServer(HTTPServer):
         # Called by serve_forever on the same thread as registry/API access.
         # It honors the pipeline's batch size and time-window conditions.
         try:
-            self.runtime.process_pending_events()
+            self.runtime.poll_background_integrations()
         except Exception as exc:  # pipeline records the failure and restores the batch
             logger.error(
                 "sentinel_runtime_batch_error error_type=%s",

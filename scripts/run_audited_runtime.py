@@ -16,15 +16,23 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from run_live_runtime import seed_missing_agents  # noqa: E402
 from sentinelagent.approval_security import Approval, ApprovalSecurityEngine  # noqa: E402
+from sentinelagent.distributed_workers import SharedCoordinationStore  # noqa: E402
+from sentinelagent.falkordb_graph import (  # noqa: E402
+    FalkorDBConfig,
+    FalkorDBInteractionGraph,
+    FalkorDBUnavailableError,
+)
 from sentinelagent.kafka_adapter import (  # noqa: E402
     KafkaConfig,
     KafkaDisconnectedError,
     KafkaEventConsumer,
+    KafkaEventPublisher,
     KafkaUnavailable,
     ensure_kafka_topic,
 )
 from sentinelagent.live_dashboard import LiveDashboardSnapshotProvider  # noqa: E402
 from sentinelagent.models import utc_now  # noqa: E402
+from sentinelagent.opa_client import OPAConfig, OPAPolicyEngine  # noqa: E402
 from sentinelagent.persistent_audit import PersistentAuditTrail  # noqa: E402
 from sentinelagent.persistent_event_stream import PersistentEventStream  # noqa: E402
 from sentinelagent.interaction_store import InteractionStore  # noqa: E402
@@ -232,17 +240,29 @@ class AuditedLocalSentinelRuntime(LocalSentinelRuntime):
                     Path(audit_database_path).with_name("orchestrator-checkpoints.sqlite3")
                 )
 
+        if "edge_replay_database_path" not in kwargs:
+            audit_database_path = getattr(audit_trail, "database_path", None)
+            if (
+                audit_database_path is not None
+                and str(audit_database_path) != ":memory:"
+            ):
+                kwargs["edge_replay_database_path"] = (
+                    Path(audit_database_path).with_name("edge-replay.sqlite3")
+                )
+
         super().__init__(
             registry,
             event_stream=event_stream,
+            audit_provider=self.audit_trail.list_recent,
             **kwargs,
         )
-        # The provider must use the same pipeline and registry instances as the
-        # request handler so the dashboard shows both live state and durable logs.
+        # Preserve coordination_store and live kafka_status wiring from super()
         self.dashboard_provider = LiveDashboardSnapshotProvider(
             self.pipeline,
             self.registry,
             audit_provider=self.audit_trail.list_recent,
+            coordination_store=self.coordination_store,
+            kafka_status_provider=self.kafka_status_snapshot,
         )
 
     def build_recovery_context_manifest(
@@ -426,9 +446,23 @@ def run_kafka_coordinator(
         )
     try:
         while True:
-            runtime.pipeline.process_pending_events()
+            runtime.poll_distributed_coordination()
+            if not (runtime.dispatch_to_workers and runtime.coordination_store is not None):
+                runtime.pipeline.process_pending_events()
             try:
-                consumer.stage_next(runtime.pipeline.event_stream, timeout=0.1)
+                raw_stream = runtime.pipeline.event_stream
+                staged_events: list[dict[str, Any]] = []
+
+                class _CoordinatorStagingStream:
+                    def publish(self, event: dict[str, Any], *, receipt: Any = None) -> Any:
+                        res = raw_stream.publish(event, receipt=receipt)
+                        staged_events.append(event)
+                        return res
+
+                staged = consumer.stage_next(_CoordinatorStagingStream(), timeout=0.1)  # type: ignore[arg-type]
+                if staged and runtime.dispatch_to_workers and runtime.coordination_store is not None:
+                    for ev in staged_events:
+                        runtime.coordination_store.enqueue_event(ev)
             except KafkaDisconnectedError as exc:
                 logging.warning("kafka_consumer_transient_error error=%s", exc)
     finally:
@@ -453,10 +487,45 @@ def main() -> int:
         help="JSON config used only to register missing local agents",
     )
     parser.add_argument("--approval-config", type=Path, help="Trusted public keys and scopes")
+    parser.add_argument(
+        "--coordination-db",
+        type=Path,
+        default=None,
+        help="Shared coordination SQLite WAL database for distributed workers",
+    )
+    parser.add_argument(
+        "--no-coordination-db",
+        action="store_true",
+        help="Disable shared worker coordination database",
+    )
+    parser.add_argument(
+        "--worker-dispatch",
+        action="store_true",
+        default=os.getenv("SENTINEL_WORKER_DISPATCH", "false").strip().lower() in {"1", "true", "yes"},
+        help="Enqueue runtime events to SharedCoordinationStore for external SentinelWorker processes",
+    )
+    parser.add_argument(
+        "--enable-kafka",
+        action="store_true",
+        default=bool(os.getenv("KAFKA_BOOTSTRAP_SERVERS")),
+        help="Attach Kafka publisher and non-blocking consumer to HTTP runtime",
+    )
+    parser.add_argument(
+        "--enable-opa",
+        action="store_true",
+        default=bool(os.getenv("OPA_URL")),
+        help="Evaluate security policies via external OPA server (OPA_* env vars)",
+    )
+    parser.add_argument(
+        "--enable-falkordb",
+        action="store_true",
+        default=bool(os.getenv("FALKORDB_HOST")),
+        help="Enable FalkorDB graph persistence and queries (FALKORDB_* env vars)",
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--approved-operation", type=Path, help="Run a signed local operation file")
     mode.add_argument("--kafka-consumer-config", type=Path, help="Run a Kafka intake coordinator")
-    mode.add_argument("--kafka-from-env", action="store_true", help="Run Kafka coordinator from KAFKA_* environment variables")
+    mode.add_argument("--kafka-from-env", action="store_true", help="Run headless Kafka coordinator from KAFKA_* env vars")
     mode.add_argument("--resume-recovery", action="store_true", help="Resume interrupted recovery records")
     args = parser.parse_args()
     if args.approved_operation and not args.approval_config:
@@ -465,8 +534,8 @@ def main() -> int:
         parser.error("--batch-size and --max-wait-seconds must be greater than zero")
     if not 0 <= args.port <= 65535:
         parser.error("--port must be between 0 and 65535")
-    if args.host not in {"127.0.0.1", "localhost", "::1"}:
-        logging.warning("Non-loopback bind requested. Add authentication/TLS before network exposure.")
+    if args.host not in {"127.0.0.1", "localhost", "::1"} and not os.getenv("SENTINEL_API_TOKEN"):
+        logging.warning("Non-loopback bind requested without SENTINEL_API_TOKEN. Set SENTINEL_API_TOKEN and SENTINEL_ADMIN_TOKEN.")
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     args.state_dir.mkdir(parents=True, exist_ok=True)
@@ -475,6 +544,10 @@ def main() -> int:
     server = None
     interaction_store = None
     approval_engine = None
+    coord_store = None
+    falkordb_graph = None
+    kafka_publisher = None
+    kafka_consumer = None
     runtime = None
     try:
         encryption_key_hex = os.getenv("SENTINEL_INTERACTION_ENCRYPTION_KEY")
@@ -512,6 +585,51 @@ def main() -> int:
                 approval_engine = load_approval_engine(args.approval_config, registry, args.state_dir)
             except (OSError, TypeError, ValueError):
                 parser.error("Invalid approval configuration")
+
+        policy_engine = None
+        if args.enable_opa:
+            opa_config = OPAConfig.from_env()
+            policy_engine = OPAPolicyEngine(
+                opa_config,
+                registry=registry,
+                audit_sink=audit.record,
+            )
+            logging.info("OPA policy engine enabled endpoint=%s", opa_config.endpoint)
+
+        if args.enable_falkordb:
+            try:
+                falkordb_graph = FalkorDBInteractionGraph(FalkorDBConfig.from_env())
+                healthy = falkordb_graph.health_check()
+                logging.info(
+                    "FalkorDB integration initialized host=%s:%d healthy=%s",
+                    falkordb_graph.config.host,
+                    falkordb_graph.config.port,
+                    healthy,
+                )
+            except FalkorDBUnavailableError as exc:
+                logging.warning("FalkorDB driver unavailable (%s); continuing with in-memory graph", exc)
+                falkordb_graph = None
+
+        if not args.no_coordination_db:
+            coord_path = args.coordination_db or Path(
+                os.getenv("SENTINEL_COORDINATION_DB", str(args.state_dir / "coordination.sqlite3"))
+            )
+            coord_store = SharedCoordinationStore(coord_path)
+            logging.info("Shared coordination store initialized path=%s worker_dispatch=%s", coord_path, args.worker_dispatch)
+
+        if args.enable_kafka and not (args.kafka_consumer_config or args.kafka_from_env):
+            try:
+                kcfg = KafkaConfig.from_env()
+                try:
+                    ensure_kafka_topic(kcfg)
+                except Exception as topic_exc:
+                    logging.warning("Kafka topic ensure deferred/failed: %s", type(topic_exc).__name__)
+                kafka_publisher = KafkaEventPublisher.from_config(kcfg)
+                kafka_consumer = KafkaEventConsumer.from_config(kcfg)
+                logging.info("Kafka transport attached bootstrap=%s topic=%s", kcfg.bootstrap_servers, kcfg.topic)
+            except KafkaUnavailable as exc:
+                logging.warning("Kafka client unavailable (%s); continuing without Kafka", exc)
+
         runtime = AuditedLocalSentinelRuntime(
             registry,
             audit,
@@ -519,6 +637,12 @@ def main() -> int:
             max_wait_seconds=args.max_wait_seconds,
             interaction_store=interaction_store,
             approval_security_engine=approval_engine,
+            policy_engine=policy_engine,
+            falkordb_graph=falkordb_graph,
+            coordination_store=coord_store,
+            dispatch_to_workers=args.worker_dispatch,
+            kafka_publisher=kafka_publisher,
+            kafka_consumer=kafka_consumer,
         )
         if args.approved_operation:
             try:
@@ -605,6 +729,12 @@ def main() -> int:
                 runtime.close()
             except Exception as exc:
                 logging.error("runtime_close_error error_type=%s", type(exc).__name__)
+        if kafka_consumer is not None:
+            kafka_consumer.close()
+        if coord_store is not None:
+            coord_store.close()
+        if falkordb_graph is not None:
+            falkordb_graph.close()
         if interaction_store is not None:
             try:
                 interaction_store.close()

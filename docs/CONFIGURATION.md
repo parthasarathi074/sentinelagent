@@ -15,6 +15,7 @@ All sensitive credentials (encryption keys, API tokens, SASL/TLS passwords) must
 | `SENTINEL_API_TOKEN` | *(unset)* | Optional Bearer token protecting `/api/snapshot`, `/api/metrics`, `/api/security`, `/api/workers`, `/api/recovery`, and `POST /api/edge-requests`. |
 | `SENTINEL_ADMIN_TOKEN` | *(unset)* | Bearer token required for privileged admin endpoints (`POST /api/admin/resume-recovery`). |
 | `SENTINEL_COORDINATION_DB` | `.sentinel-state/coordination.sqlite3` | Shared SQLite WAL database path for distributed workers. |
+| `SENTINEL_WORKER_DISPATCH` | `false` | When `true`, `run_audited_runtime.py` dispatches events to `SharedCoordinationStore` for external `SentinelWorker` processes and applies completed worker batch results through OPA/recovery. |
 | `SENTINEL_WORKER_ID` | `worker-<pid>` | Unique identifier for a distributed worker process. |
 
 ## 2. Kafka (`KafkaConfig.from_env`)
