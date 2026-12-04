@@ -11,6 +11,8 @@ SentinelAgent is a prototype security framework for multi-agent data pipelines. 
 
 ## Architecture and event processing
 
+- [Architecture implementation and operations](architecture-implementation.md)
+
 - [Event Stream Architecture](event-stream-architecture.md) – Event flow, event-stream implementations, micro-batch processing, and optional Kafka integration.
 - [Event Schema](event-schema.md) – Security event structure and fields.
 - [Sentinel Edge Protocol](sentinel-edge-protocol.md) – Edge communication and security context.

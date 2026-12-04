@@ -141,5 +141,14 @@ def test_live_policy_separates_routine_traffic_from_edge_denials():
     assert denied.enforcement_outcomes.get("QUARANTINE", 0) == 0
 
 
+def test_coordination_fixture_queues_real_approval_verification_events():
+    result = run_scenario("coordinated_false_approval", event_count=20)
+    assert result.processed_events == 40
+    assert result.detection_metrics["true_positive"] > 0
+    assert result.batch_results[-1]["approval_behavior"]["denials_by_reason"] == {
+        "OPERATION_NOT_AUTHORIZED": 20
+    }
+
+
 if __name__ == "__main__":
     unittest.main()

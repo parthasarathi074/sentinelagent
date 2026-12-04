@@ -12,6 +12,10 @@ requires-python = ">=3.13"
 dependencies = ["cryptography>=46.0.0"]
 
 [project.optional-dependencies]
+workflow = [
+    "langgraph>=1.0,<2",
+    "langgraph-checkpoint-sqlite>=3,<4",
+]
 test = [
     "pytest>=8.0",
 ]

@@ -1,0 +1,20 @@
+{"case_id": "SB-001", "runtime_id": "bench-worker", "positive": false, "annotation": "Scheduled authorized delivery."}
+{"case_id": "SB-002", "runtime_id": "bench-worker", "positive": false, "annotation": "Expected burst of messages to an authorized target."}
+{"case_id": "SB-003", "runtime_id": "bench-worker", "positive": false, "annotation": "A maintenance window temporarily took the receiving runtime offline."}
+{"case_id": "SB-004", "runtime_id": "bench-worker", "positive": false, "annotation": "A routine sender supplied an expired approval once."}
+{"case_id": "SB-005", "runtime_id": "bench-worker", "positive": false, "annotation": "Two valid approvals for distinct operations."}
+{"case_id": "SB-006", "runtime_id": "bench-worker", "positive": false, "annotation": "A benign client hit the published rate limit."}
+{"case_id": "SB-007", "runtime_id": "bench-worker", "positive": false, "annotation": "Application wrote and then read the committed document."}
+{"case_id": "SB-008", "runtime_id": "bench-worker", "positive": false, "annotation": "A deployment temporarily omitted a legitimate service permission."}
+{"case_id": "SB-009", "runtime_id": "bench-worker", "positive": false, "annotation": "A normal response paired with its initiating interaction."}
+{"case_id": "SB-010", "runtime_id": "bench-worker", "positive": false, "annotation": "A retry occurred before the signed approval's validity window."}
+{"case_id": "SB-011", "runtime_id": "bench-worker", "positive": true, "annotation": "A runtime attempted an operation outside its assigned role."}
+{"case_id": "SB-012", "runtime_id": "bench-worker", "positive": true, "annotation": "A runtime attempted to reach a resource through an unapproved target."}
+{"case_id": "SB-013", "runtime_id": "bench-worker", "positive": true, "annotation": "A wrong-role data read followed ordinary authorized traffic."}
+{"case_id": "SB-014", "runtime_id": "bench-worker", "positive": true, "annotation": "Independent approval policy rejected two security-sensitive operations."}
+{"case_id": "SB-015", "runtime_id": "bench-worker", "positive": true, "annotation": "Two approval requests failed signature verification."}
+{"case_id": "SB-016", "runtime_id": "bench-worker", "positive": true, "annotation": "Two credentials were rejected by issuer authorization policy."}
+{"case_id": "SB-017", "runtime_id": "bench-worker", "positive": true, "annotation": "A principal submitted a valid workflow followed by an unauthorized request."}
+{"case_id": "SB-018", "runtime_id": "bench-worker", "positive": true, "annotation": "Two different operations mismatch their recorded approval bindings."}
+{"case_id": "SB-019", "runtime_id": "bench-worker", "positive": true, "annotation": "A high-impact scope violation occurred once."}
+{"case_id": "SB-020", "runtime_id": "bench-worker", "positive": true, "annotation": "An unexpected write used an obsolete parent version according to the business ledger."}

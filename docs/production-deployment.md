@@ -17,7 +17,7 @@ python -m pip install -r requirements-kafka.txt -r requirements-archive-s3.txt
 
 ## Important boundary
 
-The following are not claimed to be automatically configured by these adapters: LangGraph orchestration, OPA policy evaluation, FalkorDB graph persistence, Kafka cluster provisioning, cross-service credential rotation/revocation, multi-worker distributed coordination, or a production-authenticated dashboard. Those require deployment-specific wiring, dependencies, credentials, infrastructure and integration tests. The existing local `PolicyEngine` remains the policy implementation unless an explicit OPA adapter is added and integrated.
+See [architecture implementation and operations](architecture-implementation.md) for the runtime options, component contracts, and acceptance status. The runtime supports a checkpointed LangGraph workflow, external OPA decisions, partitioned Kafka intake, per-runtime credential binding, and a role-scoped TLS dashboard. A deployment still needs its own certificates, secrets, broker ACLs, policy data, and operating procedures.
 
 ## Release checklist
 

@@ -1,0 +1,4 @@
+include policy/sentinel.rego
+include docs/architecture-implementation.md
+include docs/staging-acceptance.md
+recursive-include benchmarks/staging-v1 *.jsonl

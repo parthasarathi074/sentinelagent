@@ -32,12 +32,16 @@ class AnalysisPipeline:
         max_wait_seconds: float = 1.0,
         recovery_database_path: str | Path | None = None,
         require_security_evidence: bool = False,
+        policy_engine: PolicyEngine | None = None,
     ) -> None:
         self.analysis_engine = AnalysisEngine()
         self.cross_batch_analyzer = CrossBatchAnalyzer(
             require_security_evidence=require_security_evidence
         )
-        self.policy_engine = PolicyEngine(observe_only=require_security_evidence)
+        self.policy_engine = (
+            policy_engine if policy_engine is not None
+            else PolicyEngine(observe_only=require_security_evidence)
+        )
         self.registry = registry
         self.metrics = Metrics()
         self.policy_enforcer = (
@@ -131,6 +135,7 @@ class AnalysisPipeline:
         for evidence_key in (
             "response_event_count",
             "authorization_denials",
+            "data_lineage",
             "graph_risk_assessments",
             "approval_behavior",
             "approval_coordination_assessment",

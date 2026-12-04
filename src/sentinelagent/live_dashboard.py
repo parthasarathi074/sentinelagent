@@ -209,6 +209,9 @@ class LiveDashboardSnapshotProvider:
             "interaction_relationships": _json_safe(
                 pipeline_state.get("runtime_target_interactions", {})
             ),
+            "data_lineage": _json_safe(
+                pipeline_state.get("data_lineage", {}).get("operations", [])[-50:]
+            ),
             "quarantine_events": quarantined_agents,
             "replacement_events": replacement_relations,
             "recovery_state": _json_safe(

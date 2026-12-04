@@ -4,7 +4,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from sentinelagent.kafka_adapter import KafkaEventConsumer, KafkaEventPublisher
+from sentinelagent.kafka_adapter import KafkaEventConsumer, KafkaEventExporter, KafkaEventPublisher
 from sentinelagent.persistent_event_stream import PersistentEventStream
 
 
@@ -154,3 +154,34 @@ def test_worker_commits_only_after_successful_output_delivery():
     downstream.flush.side_effect = flush
     assert worker.forward_next(publisher)
     upstream.commit.assert_called_once_with(message=message, asynchronous=False)
+
+
+def test_export_cursor_advances_after_publish_and_resumes_on_restart(tmp_path):
+    source = tmp_path / "events.sqlite3"
+    cursor = tmp_path / "export.sqlite3"
+    with PersistentEventStream(source) as stream:
+        for identifier in ("first", "second"):
+            stream.publish({
+                "event_id": identifier,
+                "event_type": "INTER_AGENT_REQUEST",
+                "schema_version": "1.0",
+                "edge_id": "edge",
+            })
+    publisher = Mock(topic="raw")
+    publisher.publish_confirmed.side_effect = OSError("Kafka unavailable")
+    exporter = KafkaEventExporter(source, cursor, publisher)
+    try:
+        with pytest.raises(OSError, match="Kafka unavailable"):
+            exporter.publish_next()
+        publisher.publish_confirmed.side_effect = None
+        assert exporter.publish_next()
+        assert publisher.publish_confirmed.call_args.args[0]["event_id"] == "first"
+    finally:
+        exporter.close()
+    reopened = KafkaEventExporter(source, cursor, publisher)
+    try:
+        assert reopened.publish_next()
+        assert publisher.publish_confirmed.call_args.args[0]["event_id"] == "second"
+        assert not reopened.publish_next()
+    finally:
+        reopened.close()

@@ -7,6 +7,7 @@ from typing import Any
 
 from sentinelagent.analysis_pipeline import AnalysisPipeline
 from sentinelagent.experiments.agent_factory import create_agent_registry
+from sentinelagent.experiments.approval_fixture import ApprovalScopeFixture
 from sentinelagent.experiments.scenarios import ScenarioId
 from sentinelagent.experiments.workload import generate_workload
 from sentinelagent.registry import AgentRegistry
@@ -90,9 +91,11 @@ def run_scenario(
     if max_wait_seconds <= 0:
         raise ValueError("max_wait_seconds must be positive")
 
+    approval_scenario = scenario_id == ScenarioId.COORDINATED_FALSE_APPROVAL
     registry: AgentRegistry = create_agent_registry(
         agent_count=agent_count,
         seed=seed,
+        approval_fixture=approval_scenario,
     )
 
     pipeline = AnalysisPipeline(
@@ -119,10 +122,15 @@ def run_scenario(
     processed_events = 0
 
     started = perf_counter()
+    approval_fixture = None
 
     try:
+        if approval_scenario:
+            approval_fixture = ApprovalScopeFixture(registry)
         for item in workload:
             edge_result = pipeline.handle_edge_request(item.request)
+            if approval_fixture is not None:
+                pipeline.event_stream.publish(approval_fixture.observe(item.request))
 
             decision = edge_result.decision.value
             reason = edge_result.reason
@@ -254,6 +262,8 @@ def run_scenario(
         )
 
     finally:
+        if approval_fixture is not None:
+            approval_fixture.close()
         if pipeline.recovery_manager is not None:
             pipeline.recovery_manager.close()
         registry.close()

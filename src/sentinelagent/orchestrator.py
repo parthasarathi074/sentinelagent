@@ -126,19 +126,46 @@ class LocalAgentOrchestrator:
         resource_id: str | None = None,
     ) -> MessageWorkflowResult:
         """Ingest a message, then send it to validation through Sentinel."""
-        ingest_agent = self._active_agent_for_role("ingest")
-        validator_agent = self._active_agent_for_role("validator")
+        source_runtime_id, ingest_result = self.stage_message(message)
+        return self.validate_staged_message(
+            source_runtime_id,
+            ingest_result,
+            request_id=request_id,
+            trace_id=trace_id,
+            edge_id=edge_id,
+            resource_id=resource_id,
+        )
 
+    def stage_message(self, message: Any) -> tuple[str, dict[str, Any]]:
+        """Run the trusted local ingest stage and bind its output to the runtime."""
+        ingest_agent = self._active_agent_for_role("ingest")
+        self._active_agent_for_role("validator")
         ingest_result = self._executor.execute(
             ingest_agent.runtime_agent_id,
             {"message": message},
         )
+        return ingest_agent.runtime_agent_id, ingest_result
 
+    def validate_staged_message(
+        self,
+        source_runtime_id: str,
+        ingest_result: dict[str, Any],
+        *,
+        request_id: str | None = None,
+        trace_id: str | None = None,
+        edge_id: str | None = None,
+        resource_id: str | None = None,
+    ) -> MessageWorkflowResult:
+        """Continue through the gateway if the ingest runtime is still active."""
         if ingest_result.get("status") != "INGESTED":
             return MessageWorkflowResult(
                 ingest_result=ingest_result,
                 interaction_result=None,
             )
+        ingest_agent = self._active_agent_for_role("ingest")
+        if ingest_agent.runtime_agent_id != source_runtime_id:
+            raise PermissionError("The staged ingest runtime has changed")
+        validator_agent = self._active_agent_for_role("validator")
 
         permission = TEMPORARY_AGENT_RESPONSE_PERMISSIONS.get(ingest_agent.role)
         if permission is None or permission not in ingest_agent.permissions:

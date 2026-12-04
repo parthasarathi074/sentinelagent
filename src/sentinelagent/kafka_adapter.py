@@ -8,6 +8,8 @@ through an explicit deployment adapter/configuration.
 from __future__ import annotations
 
 import json
+import sqlite3
+from pathlib import Path
 from typing import Any, Callable
 
 from sentinelagent.persistent_event_stream import PersistentEventStream
@@ -61,6 +63,67 @@ class KafkaEventPublisher:
         if remaining:
             raise TimeoutError(f"{remaining} Kafka message(s) were not delivered before timeout")
         return remaining
+
+    def publish_confirmed(self, event: dict[str, Any], *, edge_id: str) -> None:
+        reports = []
+        self.publish(event, edge_id=edge_id, callback=reports.append)
+        self.flush()
+        if reports != [None]:
+            raise RuntimeError("Kafka did not return a successful delivery report")
+
+
+class KafkaEventExporter:
+    """Export the committed local event log with a durable Kafka delivery cursor."""
+
+    def __init__(self, source: Path, cursor: Path, publisher: KafkaEventPublisher) -> None:
+        if source.resolve() == cursor.resolve():
+            raise ValueError("The exporter cursor requires a separate database")
+        self._source = sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)
+        self._cursor = sqlite3.connect(cursor)
+        self._publisher = publisher
+        with self._cursor:
+            self._cursor.execute(
+                "CREATE TABLE IF NOT EXISTS kafka_cursor (topic TEXT PRIMARY KEY, position INTEGER)"
+            )
+
+    def publish_next(self) -> bool:
+        topic = self._publisher.topic
+        with self._cursor:
+            self._cursor.execute("BEGIN IMMEDIATE")
+            saved = self._cursor.execute(
+                "SELECT position FROM kafka_cursor WHERE topic = ?", (topic,)
+            ).fetchone()
+            pending = self._source.execute(
+                "SELECT sequence_number, event_json FROM events "
+                "WHERE sequence_number > ? ORDER BY sequence_number LIMIT 1",
+                (saved[0] if saved else 0,),
+            ).fetchone()
+            if pending is None:
+                return False
+            position, raw_event = pending
+            event = json.loads(raw_event)
+            if (
+                not isinstance(event, dict)
+                or event.get("schema_version") != "1.0"
+                or any(not isinstance(event.get(field), str) or not event[field].strip()
+                       for field in ("event_id", "event_type"))
+            ):
+                raise ValueError(f"Event at position {position} has an incompatible envelope")
+            edge_id = event.get("edge_id")
+            if not isinstance(edge_id, str) or not edge_id.strip():
+                # Non-edge telemetry uses a separate stable key namespace.
+                edge_id = f'telemetry:{event["event_id"]}'
+                event["edge_id"] = edge_id
+            self._publisher.publish_confirmed(event, edge_id=edge_id)
+            self._cursor.execute(
+                "INSERT INTO kafka_cursor VALUES (?, ?) ON CONFLICT(topic) "
+                "DO UPDATE SET position=excluded.position", (topic, position)
+            )
+            return True
+
+    def close(self) -> None:
+        self._source.close()
+        self._cursor.close()
 
 
 class KafkaEventConsumer:
@@ -134,11 +197,7 @@ class KafkaEventConsumer:
             return False
 
         event, message = delivery
-        reports = []
-        publisher.publish(event, edge_id=event["edge_id"], callback=reports.append)
-        publisher.flush()
-        if reports != [None]:
-            raise RuntimeError("Kafka worker did not receive a successful delivery report")
+        publisher.publish_confirmed(event, edge_id=event["edge_id"])
         self._commit_message(message)
         return True
 

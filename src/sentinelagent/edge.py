@@ -37,6 +37,8 @@ class SentinelEdge:
     ) -> None:
         self.registry = registry
         self.event_sink = event_sink
+        self.admission_policy: Callable[[EdgeRequest], tuple[EdgeDecision, str]] | None = None
+        self.lifecycle_policy: Callable[[EdgeRequest], tuple[EdgeDecision, str]] | None = None
 
     def handle(self, request: EdgeRequest) -> EdgeResult:
         validation_error = self._validate_request(request)
@@ -74,10 +76,13 @@ class SentinelEdge:
                 target=target,
             )
         else:
-            result = self._allow(
-                request=request,
-                source=source,
-                target=target,
+            decision = EdgeDecision.ALLOW
+            if self.lifecycle_policy is not None:
+                decision, reason = self.lifecycle_policy(request)
+            if decision is EdgeDecision.ALLOW and self.admission_policy is not None:
+                decision, reason = self.admission_policy(request)
+            result = EdgeResult(
+                decision, reason, self._event(request, source, target, decision, reason)
             )
 
         self._publish(result.event)

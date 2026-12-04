@@ -6,8 +6,11 @@ separate authenticated deployment layer is provided.
 """
 from __future__ import annotations
 
+import base64
+import hmac
 import json
 import logging
+import ssl
 from pathlib import Path
 from collections.abc import Mapping
 from http.server import HTTPServer
@@ -20,15 +23,24 @@ from sentinelagent.analysis_pipeline import AnalysisPipeline
 from sentinelagent.approval_security import Approval, ApprovalSecurityEngine
 from sentinelagent.interaction_gateway import InteractionGateway, InteractionResult
 from sentinelagent.interaction_store import InteractionStore
+from sentinelagent.lifecycle_authority import (
+    LifecycleUnavailable,
+    RemoteLifecycleAuthority,
+    validate_service_token,
+)
 from sentinelagent.orchestrator import (
     ApprovedOperationResult,
     LocalAgentOrchestrator,
     MessageWorkflowResult,
 )
 from sentinelagent.dashboard import make_handler
+from sentinelagent.data_lineage import data_operation_evidence
 from sentinelagent.live_dashboard import LiveDashboardSnapshotProvider
-from sentinelagent.models import AgentStatus, EdgeRequest
+from sentinelagent.models import AgentStatus, EdgeDecision, EdgeRequest, EdgeResult
+from sentinelagent.persistent_event_stream import PersistentEventStream
+from sentinelagent.policy import PolicyEngine
 from sentinelagent.registry import AgentRegistry
+from sentinelagent.runtime_credentials import RuntimeCredentialAuthority
 from sentinelagent.temporary_agents import (
     TEMPORARY_AGENT_HANDLERS,
     TEMPORARY_AGENT_RESPONSE_PERMISSIONS,
@@ -64,6 +76,7 @@ class LocalSentinelRuntime:
         interaction_store: InteractionStore | None = None,
         approval_security_engine: ApprovalSecurityEngine | None = None,
         recovery_database_path: str | Path | None = None,
+        policy_engine: PolicyEngine | None = None,
     ) -> None:
         if batch_size <= 0:
             raise ValueError("batch_size must be greater than zero")
@@ -79,6 +92,7 @@ class LocalSentinelRuntime:
             max_wait_seconds=max_wait_seconds,
             recovery_database_path=recovery_database_path,
             require_security_evidence=True,
+            policy_engine=policy_engine,
         )
         self.dashboard_provider = LiveDashboardSnapshotProvider(
             self.pipeline,
@@ -321,17 +335,70 @@ class LocalSentinelRuntime:
         """Process at most one ready batch using the configured batch window."""
         return self.pipeline.process_pending_events()
 
+    def record_data_operation(
+        self,
+        authorization: EdgeResult,
+        *,
+        version_hash: str,
+        parent_hash: str | None = None,
+    ) -> None:
+        """Record a completed read/write from a trusted in-process data adapter."""
+        if not isinstance(authorization, EdgeResult) or authorization.decision != EdgeDecision.ALLOW:
+            raise PermissionError("Data operation requires an allowed Edge request")
+        edge = authorization.event
+        kind = {"data:read": "DATA_READ", "data:write": "DATA_WRITE"}.get(
+            edge.get("requested_permission")
+        )
+        evidence = data_operation_evidence({
+            "event_type": kind,
+            "event_id": f'data:{edge["request_id"]}',
+            "request_id": edge["request_id"],
+            "trace_id": edge["trace_id"],
+            "source_runtime_id": edge["source_agent"]["runtime_id"],
+            "resource_id": edge["resource_id"],
+            "version_hash": version_hash,
+            "parent_hash": parent_hash,
+        })
+        event = {
+            **evidence,
+            "schema_version": "1.0",
+            "edge_id": edge["edge_id"],
+            "timestamp": edge["timestamp"],
+        }
+        stream = self.pipeline.event_stream
+        if isinstance(stream, PersistentEventStream):
+            stream.publish(event, receipt=("local_data_operation", evidence["event_id"]))
+        else:
+            stream.publish(event)
+
 
 class _RuntimeHTTPServer(HTTPServer):
     """Single-threaded server so SQLite registry access stays thread-local."""
 
-    def __init__(self, address, handler, runtime: LocalSentinelRuntime):
+    def __init__(
+        self, address, handler, runtime: LocalSentinelRuntime, tls_context=None, poll_telemetry=None
+    ):
         self.runtime = runtime
+        self._tls_context = tls_context
+        self._poll_telemetry = poll_telemetry
         super().__init__(address, handler)
+
+    def get_request(self):
+        connection, address = super().get_request()
+        connection.settimeout(5)
+        if self._tls_context is not None:
+            try:
+                connection = self._tls_context.wrap_socket(connection, server_side=True)
+            except OSError:
+                connection.close()
+                raise
+        return connection, address
 
     def service_actions(self) -> None:
         # Called by serve_forever on the same thread as registry/API access.
         # It honors the pipeline's batch size and time-window conditions.
+        if self._poll_telemetry is not None:
+            self._poll_telemetry()
         try:
             self.runtime.process_pending_events()
         except Exception as exc:  # pipeline records the failure and restores the batch
@@ -345,16 +412,58 @@ def create_runtime_server(
     host: str = "127.0.0.1",
     port: int = 8765,
     rejection_callback: Callable[[int, str], None] | None = None,
+    *,
+    tls_context: ssl.SSLContext | None = None,
+    viewer_password: str | None = None,
+    operator_password: str | None = None,
+    credential_authority: RuntimeCredentialAuthority | None = None,
+    remote_lifecycle: RemoteLifecycleAuthority | None = None,
+    lifecycle_service_token: str | None = None,
+    poll_telemetry: Callable[[], None] | None = None,
 ) -> HTTPServer:
     """Create the dashboard plus POST /api/edge-requests local endpoint."""
     if not (0 <= port <= 65535):
         raise ValueError("port must be between 0 and 65535")
+    passwords = (viewer_password, operator_password)
+    if any(password is not None for password in passwords):
+        if (
+            tls_context is None
+            or any(not password or len(password) < 16 for password in passwords)
+            or viewer_password == operator_password
+        ):
+            raise ValueError("Dashboard authentication requires TLS and distinct role passwords")
+    elif host not in {"127.0.0.1", "::1", "localhost"}:
+        raise ValueError("A network dashboard requires authentication and TLS")
+    if (credential_authority is not None or remote_lifecycle is not None) and tls_context is None:
+        raise ValueError("Runtime credentials require TLS")
+    if remote_lifecycle is not None and credential_authority is not None:
+        raise ValueError("Configure either a local or a remote credential authority")
+    if credential_authority is None and remote_lifecycle is None and host not in {
+        "127.0.0.1", "::1", "localhost"
+    }:
+        raise ValueError("A network runtime requires agent credential verification")
+    lifecycle_header = None
+    if lifecycle_service_token is not None:
+        if credential_authority is None or tls_context is None:
+            raise ValueError("The lifecycle endpoint requires a local credential authority and TLS")
+        lifecycle_header = ("Bearer " + validate_service_token(lifecycle_service_token)).encode()
+    if poll_telemetry is not None and lifecycle_header is None:
+        raise ValueError("Only the authoritative lifecycle server can poll coordinator telemetry")
+    if remote_lifecycle is not None:
+        runtime.pipeline.sentinel_edge.lifecycle_policy = remote_lifecycle.admit_edge
+
+    def basic_header(username: str, password: str) -> bytes:
+        return b"Basic " + base64.b64encode(f"{username}:{password}".encode())
+
+    viewer_header = basic_header("viewer", viewer_password) if viewer_password else None
+    operator_header = basic_header("operator", operator_password) if operator_password else None
 
     allowed_rejections = {
         (400, "invalid_content_length"),
         (400, "invalid_request_body_size"),
         (400, "invalid_edge_request"),
         (404, "not_found"),
+        (403, "agent_credential_rejected"),
         (413, "invalid_request_body_size"),
         (415, "content_type_must_be_application_json"),
     }
@@ -378,8 +487,70 @@ def create_runtime_server(
     BaseHandler = make_handler(runtime.dashboard_provider)
 
     class RuntimeHandler(BaseHandler):
+        def _lifecycle_admission(self) -> None:
+            if lifecycle_header is None:
+                self._send(404, {"error": "not_found"})
+                return
+            provided = self.headers.get("Authorization", "").encode()
+            if not hmac.compare_digest(provided, lifecycle_header):
+                self._send(401, {"error": "authentication_required"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 1 <= length <= 4096:
+                    raise ValueError("Invalid content length")
+                payload = json.loads(self.rfile.read(length))
+                fields = {"source_runtime_id", "target_runtime_id", "requested_permission"}
+                if (
+                    not isinstance(payload, dict) or not fields <= payload.keys()
+                    or payload.keys() - fields - {"credential"}
+                    or any(not isinstance(payload[name], str) or not 1 <= len(payload[name]) <= 256
+                           for name in fields)
+                ):
+                    raise ValueError("Invalid admission fields")
+            except (TypeError, ValueError, OSError):
+                self._send(400, {"error": "invalid_admission_request"})
+                return
+            try:
+                allowed, _ = runtime.registry.is_authorized(
+                    payload["source_runtime_id"], payload["target_runtime_id"],
+                    payload["requested_permission"],
+                )
+            except KeyError:
+                allowed = False
+            if allowed and "credential" in payload:
+                allowed = credential_authority.verify(payload["source_runtime_id"], payload["credential"])
+            self._send(200, {"allowed": allowed})
+
+        def _authorize(self, *, write: bool = False) -> bool:
+            if viewer_header is None:
+                return True
+            provided = self.headers.get("Authorization", "").encode()
+            if hmac.compare_digest(provided, operator_header):
+                return True
+            if hmac.compare_digest(provided, viewer_header):
+                if write:
+                    self._send(403, {"error": "operator_access_required"})
+                    return False
+                return True
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Basic realm="SentinelAgent"')
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return False
+
+        def do_GET(self) -> None:  # noqa: N802 - stdlib handler contract
+            if self._authorize():
+                super().do_GET()
+
         def do_POST(self) -> None:  # noqa: N802 - stdlib handler contract
             path = urlparse(self.path).path
+            if path == "/api/lifecycle/admit":
+                self._lifecycle_admission()
+                return
+            if not self._authorize(write=True):
+                return
 
             if path != "/api/edge-requests":
                 raw_length = self.headers.get("Content-Length", "0")
@@ -396,7 +567,7 @@ def create_runtime_server(
                 return
 
             content_type = self.headers.get("Content-Type", "")
-            if "application/json" not in content_type.lower():
+            if content_type.split(";", 1)[0].strip().lower() != "application/json":
                 record_rejection(
                     415,
                     "content_type_must_be_application_json",
@@ -434,7 +605,22 @@ def create_runtime_server(
                 return
 
             try:
+                if remote_lifecycle is not None and not remote_lifecycle.allows(
+                    payload, credential=self.headers.get("X-Sentinel-Agent-Token", "")
+                ):
+                    record_rejection(403, "agent_credential_rejected")
+                    self._send(403, {"error": "agent_or_lifecycle_rejected"})
+                    return
+                if credential_authority is not None and not credential_authority.verify(
+                    payload.get("source_runtime_id"), self.headers.get("X-Sentinel-Agent-Token", "")
+                ):
+                    record_rejection(403, "agent_credential_rejected")
+                    self._send(403, {"error": "agent_credential_rejected"})
+                    return
                 response = runtime.submit_edge_request(payload)
+            except LifecycleUnavailable:
+                self._send(503, {"error": "lifecycle_authority_unavailable"})
+                return
             except ValueError:
                 # Validation failures are client errors; do not expose details
                 # that could contain untrusted input.
@@ -455,4 +641,4 @@ def create_runtime_server(
             # Never echo request bodies, which could contain sensitive metadata.
             return
 
-    return _RuntimeHTTPServer((host, port), RuntimeHandler, runtime)
+    return _RuntimeHTTPServer((host, port), RuntimeHandler, runtime, tls_context, poll_telemetry)

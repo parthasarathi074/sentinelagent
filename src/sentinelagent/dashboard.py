@@ -55,7 +55,8 @@ def make_handler(snapshot_provider: SnapshotProvider):
                 elif path == "/api/security":
                     result = {key: snapshot.get(key) for key in (
                         "agent_status", "suspicious_activity", "security_events", "interaction_relationships",
-                        "risk_state", "quarantine_events", "replacement_events", "recovery_state", "audit_trail")
+                        "risk_state", "quarantine_events", "replacement_events", "recovery_state",
+                        "data_lineage", "audit_trail")
                               if key in snapshot}
                 else:
                     result = snapshot
