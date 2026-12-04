@@ -4,6 +4,7 @@ import json
 import pytest
 
 from sentinelagent.kafka_adapter import KafkaEventConsumer, KafkaEventPublisher
+from sentinelagent.persistent_event_stream import PersistentEventStream
 
 
 class FakeProducer:
@@ -73,3 +74,49 @@ def test_consumer_decodes_and_commits_explicitly():
     adapter.commit()
     adapter.close()
     assert consumer.committed and consumer.closed
+
+
+def test_stage_survives_commit_failure_and_rejects_conflicting_redelivery(tmp_path):
+    event = {
+        "event_id": "e-1",
+        "schema_version": "1.0",
+        "edge_id": "edge-A",
+        "event_type": "INTER_AGENT_REQUEST",
+    }
+
+    class Message(FakeMessage):
+        def key(self):
+            return b"edge-A"
+
+        def value(self):
+            return json.dumps(event).encode()
+
+    class Consumer(FakeConsumer):
+        commit_attempts = 0
+
+        def poll(self, timeout):
+            return Message()
+
+        def commit(self, *, message, asynchronous):
+            assert isinstance(message, Message)
+            assert not asynchronous
+            self.commit_attempts += 1
+            if self.commit_attempts == 1:
+                raise OSError("commit unavailable")
+
+    consumer = Consumer()
+    adapter = KafkaEventConsumer("localhost:9092", "test-group", "events", consumer=consumer)
+    path = tmp_path / "events.sqlite3"
+    with PersistentEventStream(path) as stream:
+        with pytest.raises(OSError, match="commit unavailable"):
+            adapter.stage_next(stream)
+        assert stream.size() == 1
+
+    with PersistentEventStream(path) as reopened:
+        assert adapter.stage_next(reopened)
+        assert reopened.size() == 1
+        event["event_type"] = "DIFFERENT_EVENT"
+        with pytest.raises(ValueError, match="receipt conflicts"):
+            adapter.stage_next(reopened)
+        assert reopened.size() == 1
+        assert consumer.commit_attempts == 2

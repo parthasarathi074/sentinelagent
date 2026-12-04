@@ -95,11 +95,12 @@ class AnalysisPipeline:
         self,
         batch: list[Any],
         batch_id: str,
-    ) -> None:
+    ) -> dict[str, Any]:
         self._last_ingested_result = self.process(
             batch,
             batch_id=batch_id,
         )
+        return self._last_ingested_result
 
     def _handle_batch(
         self,

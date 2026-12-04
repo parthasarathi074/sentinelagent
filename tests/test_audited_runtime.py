@@ -47,6 +47,17 @@ def test_allowed_and_denied_requests_appear_in_durable_audit(tmp_path):
         assert records[1]["decision"] == "ALLOW"
         assert runtime.dashboard_provider()["audit_trail_configured"] is True
         assert runtime.dashboard_provider()["audit_trail"][0]["request_id"] == "audit-deny"
+        runtime.pipeline.micro_batch_processor.batch_size = 2
+        result = runtime.pipeline.process_pending_events()
+        assert result["event_ids"] == ["audit-allow", "audit-deny"]
+        lifecycle = audit.list_recent()
+        summary = lifecycle[0]
+        assert summary["event_type"] == "BATCH_SECURITY_DECISIONS"
+        assert summary["policy_decisions"]["runtime-A-001"]["risk_level"] in {
+            "LOW", "MEDIUM", "HIGH"
+        }
+        assert lifecycle[1]["event_type"] == "BATCH_PROCESSING_SUCCEEDED"
+        assert summary["batch_id"] == lifecycle[1]["batch_id"]
         assert audit.verify_integrity()
     finally:
         audit.close()

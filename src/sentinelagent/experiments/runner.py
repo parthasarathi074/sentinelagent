@@ -30,6 +30,7 @@ class ExperimentRunResult:
     processing_seconds: float
     events_per_second: float
     detected_runtime_count: int
+    detection_metrics: dict[str, int | float | None]
     enforcement_outcomes: dict[str, int]
     recovery_outcomes: dict[str, int]
     pipeline_metrics: dict[str, int | float | None]
@@ -38,6 +39,33 @@ class ExperimentRunResult:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def _detection_metrics(
+    request_records: list[dict[str, Any]], detected: set[str]
+) -> dict[str, int | float | None]:
+    """Compare runtime-level alerts against fixture ground truth."""
+    observed = {record["source_runtime_id"] for record in request_records}
+    positive = {
+        record["source_runtime_id"]
+        for record in request_records
+        if record["ground_truth_malicious"]
+    }
+    alerts = observed & detected
+    tp = len(positive & alerts)
+    fp = len(alerts - positive)
+    fn = len(positive - alerts)
+    tn = len(observed - positive - alerts)
+    return {
+        "true_positive": tp,
+        "false_positive": fp,
+        "false_negative": fn,
+        "true_negative": tn,
+        "precision": tp / (tp + fp) if tp + fp else None,
+        "recall": tp / (tp + fn) if tp + fn else None,
+        "f1": 2 * tp / (2 * tp + fp + fn) if tp + fp + fn else None,
+        "false_positive_rate": fp / (fp + tn) if fp + tn else None,
+    }
 
 
 def run_scenario(
@@ -162,7 +190,7 @@ def run_scenario(
 
         for batch_result in batch_results:
             assessments = batch_result.get(
-                "runtime_risk_assessments", {}
+                "cross_batch_risk_assessments", {}
             )
             if isinstance(assessments, dict):
                 for runtime_id, assessment in assessments.items():
@@ -216,6 +244,7 @@ def run_scenario(
                 processed_events / elapsed if elapsed > 0 else 0.0
             ),
             detected_runtime_count=len(detected_runtimes),
+            detection_metrics=_detection_metrics(edge_request_records, detected_runtimes),
             enforcement_outcomes=enforcement_outcomes,
             recovery_outcomes=recovery_outcomes,
             pipeline_metrics=metrics,

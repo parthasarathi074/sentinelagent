@@ -28,7 +28,7 @@ class MicroBatchProcessor:
         max_wait_seconds: float = 1.0,
         clock: Callable[[], float] | None = None,
         on_retry: Callable[[int], None] | None = None,
-        batch_handler_with_id: Callable[[list[Any], str], None] | None = None,
+        batch_handler_with_id: Callable[[list[Any], str], Any] | None = None,
     ) -> None:
         if (
             isinstance(batch_size, bool)
@@ -102,6 +102,7 @@ class MicroBatchProcessor:
             self._retry_events_pending -= retry_event_count
 
             try:
+                result = None
                 if retry_event_count and self.on_retry is not None:
                     self.on_retry(retry_event_count)
                 if self.batch_handler_with_id is None:
@@ -132,8 +133,8 @@ class MicroBatchProcessor:
                         )
 
                     self._retry_batch_id = batch_id
-                    self.batch_handler_with_id(batch, batch_id)
-                    self._retry_batch_id = None
+                    result = self.batch_handler_with_id(batch, batch_id)
+                self._retry_batch_id = None
             except Exception as exc:
                 restore_batch = self.event_stream.restore_batch
 
@@ -149,11 +150,12 @@ class MicroBatchProcessor:
                 self._batch_started_at = None
                 raise
 
-        acknowledge_batch = getattr(
-            self.event_stream, "acknowledge_batch", None
-        )
-        if callable(acknowledge_batch):
-            acknowledge_batch(batch)
+            acknowledge_analysis = getattr(self.event_stream, "acknowledge_analysis", None)
+            acknowledge_batch = getattr(self.event_stream, "acknowledge_batch", None)
+            if result is not None and callable(acknowledge_analysis):
+                acknowledge_analysis(batch, result)
+            elif callable(acknowledge_batch):
+                acknowledge_batch(batch)
 
         if self.event_stream.size() == 0:
             self._batch_started_at = None

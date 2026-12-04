@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import json
+import subprocess
+from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -15,7 +18,7 @@ import sys
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from run_audited_runtime import AuditedLocalSentinelRuntime
+from run_audited_runtime import AuditedLocalSentinelRuntime  # noqa: E402
 
 
 @pytest.fixture
@@ -123,6 +126,63 @@ def test_signed_approval_is_verified_before_gateway_execution(approved_runtime):
     assert "signature" not in str(records).lower()
     assert runtime.pipeline.event_stream.size() == 3
     assert audit.verify_integrity()
+
+
+def test_audited_cli_loads_approval_config_and_rejects_replay(tmp_path, monkeypatch):
+    state_dir = tmp_path / "cli-state"
+    agent_config = json.loads((ROOT / "config" / "local-agents.example.json").read_text())
+    agent_config["agents"][0]["permissions"].append("approval:issue")
+    agents_file = tmp_path / "agents.json"
+    agents_file.write_text(json.dumps(agent_config))
+
+    signer = Ed25519PrivateKey.generate()
+    key_hex = signer.public_key().public_bytes_raw().hex()
+    trust = tmp_path / "trust.json"
+    trust.write_text(json.dumps({"issuers": {"runtime-A-001": {
+        "public_key_hex": key_hex,
+        "scopes": {"runtime-B-001": ["validate_message"]},
+    }}}))
+    now = datetime.now(timezone.utc)
+    request_id = "cli-request"
+    trace_id = "cli-trace"
+    approval = create_signed_approval(
+        signer,
+        approval_id="cli-approval",
+        issuer_runtime_id="runtime-A-001",
+        subject_runtime_id="runtime-B-001",
+        request_id=request_id,
+        trace_id=trace_id,
+        operation=OPERATION,
+        issued_at=(now - timedelta(seconds=1)).isoformat(),
+        expires_at=(now + timedelta(minutes=1)).isoformat(),
+    )
+    request = tmp_path / "operation.json"
+    request.write_text(json.dumps({
+        "approval": asdict(approval),
+        "operation": OPERATION,
+        "request_id": request_id,
+        "trace_id": trace_id,
+    }))
+    monkeypatch.setenv("SENTINEL_INTERACTION_ENCRYPTION_KEY", bytes(range(32)).hex())
+    command = [
+        sys.executable, str(ROOT / "scripts" / "run_audited_runtime.py"),
+        "--state-dir", str(state_dir), "--config", str(agents_file),
+        "--approval-config", str(trust), "--approved-operation", str(request),
+    ]
+    first = subprocess.run(command, capture_output=True, text=True, timeout=10)
+    assert first.returncode == 0, first.stderr
+    assert json.loads(first.stdout)["accepted"]
+    second = subprocess.run(command, capture_output=True, text=True, timeout=10)
+    assert second.returncode == 1, second.stderr
+    assert json.loads(second.stdout)["approval"]["reason"] == "REPLAYED"
+    with PersistentAuditTrail(state_dir / "audit-trail.sqlite3") as audit:
+        decisions = [
+            row["decision"]
+            for row in audit.list_recent()
+            if row["event_type"] == "APPROVAL_VERIFICATION"
+        ]
+        assert decisions == ["DENY", "ALLOW"]
+        assert audit.verify_integrity()
 
 
 def test_operation_tampering_is_rejected_before_agent_execution(approved_runtime):

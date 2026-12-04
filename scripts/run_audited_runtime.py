@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import sys
@@ -14,6 +15,8 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from run_live_runtime import seed_missing_agents  # noqa: E402
+from sentinelagent.approval_security import Approval, ApprovalSecurityEngine  # noqa: E402
+from sentinelagent.kafka_adapter import KafkaEventConsumer, KafkaUnavailable  # noqa: E402
 from sentinelagent.live_dashboard import LiveDashboardSnapshotProvider  # noqa: E402
 from sentinelagent.models import utc_now  # noqa: E402
 from sentinelagent.persistent_audit import PersistentAuditTrail  # noqa: E402
@@ -132,6 +135,30 @@ def _build_runtime_audit_event(
     return _build_interaction_failure_audit_event(event)
 
 
+def _build_analysis_audit_event(result: dict[str, Any]) -> dict[str, Any]:
+    """Persist decision metadata alongside the successful batch acknowledgment."""
+    decisions = result.get("policy_decisions_json", {})
+    return {
+        "event_type": "BATCH_SECURITY_DECISIONS",
+        "captured_at": utc_now(),
+        "policy_decisions": {
+            runtime_id: {
+                "risk_score": decision.get("risk_score"),
+                "risk_level": decision.get("risk_level"),
+                "action": decision.get("action"),
+                "reasons": decision.get("reasons"),
+            }
+            for runtime_id, decision in decisions.items()
+        },
+        "enforced_actions": result.get("enforced_actions", {}),
+        "replacement_runtime_ids": result.get("replacement_runtime_ids", {}),
+        "recovery_states": {
+            runtime_id: {"state": recovery["state"], "attempt": recovery["attempt"]}
+            for runtime_id, recovery in result.get("recovery_results", {}).items()
+        },
+    }
+
+
 class AuditedLocalSentinelRuntime(LocalSentinelRuntime):
     """Local runtime that durably records every valid edge authorization result."""
 
@@ -143,6 +170,7 @@ class AuditedLocalSentinelRuntime(LocalSentinelRuntime):
             audit_trail.database_path,
             audit_trail=audit_trail,
             audit_event_factory=_build_runtime_audit_event,
+            analysis_audit_factory=_build_analysis_audit_event,
         )
 
         if "recovery_database_path" not in kwargs:
@@ -266,6 +294,83 @@ class AuditedLocalSentinelRuntime(LocalSentinelRuntime):
 
 
 
+def load_approval_engine(
+    config_path: Path, registry: AgentRegistry, state_dir: Path
+) -> ApprovalSecurityEngine:
+    """Load public issuer keys and explicit operation scopes."""
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    if not isinstance(config, dict) or set(config) != {"issuers"}:
+        raise ValueError("Approval configuration requires an issuers object")
+    issuers = config["issuers"]
+    if not isinstance(issuers, dict) or not issuers:
+        raise ValueError("issuers must be a non-empty object")
+
+    keys = {}
+    scopes = {}
+    for runtime_id, settings in issuers.items():
+        if not isinstance(settings, dict) or set(settings) != {"public_key_hex", "scopes"}:
+            raise ValueError("Each issuer requires public_key_hex and scopes")
+        public_key = settings["public_key_hex"]
+        if not isinstance(public_key, str) or len(public_key) != 64:
+            raise ValueError("public_key_hex must contain 64 hexadecimal characters")
+        keys[runtime_id] = bytes.fromhex(public_key)
+        scopes[runtime_id] = settings["scopes"]
+
+    return ApprovalSecurityEngine(
+        registry, keys, scopes, state_dir / "approval-replay.sqlite3"
+    )
+
+
+def run_operation_file(runtime: AuditedLocalSentinelRuntime, request: Path) -> int:
+    """Submit one signed message operation as a trusted local caller."""
+    payload = json.loads(request.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict) or set(payload) != {
+        "approval", "operation", "request_id", "trace_id"
+    }:
+        raise ValueError("Operation file requires approval, operation, request_id and trace_id")
+    if not isinstance(payload["approval"], dict) or not isinstance(payload["operation"], dict):
+        raise ValueError("approval and operation must be objects")
+    for field in ("request_id", "trace_id"):
+        if not isinstance(payload[field], str) or not payload[field].strip():
+            raise ValueError(f"{field} must be a non-empty string")
+    result = runtime.run_approved_operation(
+        Approval(**payload["approval"]),
+        payload["operation"],
+        requested_permission="message:send",
+        request_id=payload["request_id"],
+        trace_id=payload["trace_id"],
+    )
+    print(json.dumps({
+        "accepted": result.accepted,
+        "approval": result.approval_decision.to_dict(),
+    }, sort_keys=True))
+    return 0 if result.accepted else 1
+
+
+def run_kafka_coordinator(runtime: AuditedLocalSentinelRuntime, config_path: Path) -> None:
+    """Run one broker consumer and one owner of the durable analysis state."""
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    if not isinstance(config, dict):
+        raise ValueError("Kafka coordinator configuration must be an object")
+    fields = ("bootstrap_servers", "group_id", "topic")
+    extras = set(config) - {*fields, "connection_options"}
+    if extras or any(not isinstance(config.get(field), str) for field in fields):
+        raise ValueError("Kafka configuration requires bootstrap_servers, group_id and topic")
+    options = config.get("connection_options", {})
+    if not isinstance(options, dict):
+        raise ValueError("connection_options must be an object")
+    consumer = KafkaEventConsumer(
+        **{field: config[field] for field in fields},
+        connection_options=options,
+    )
+    try:
+        while True:
+            runtime.pipeline.process_pending_events()
+            consumer.stage_next(runtime.pipeline.event_stream, timeout=0.1)
+    finally:
+        consumer.close()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default=os.getenv("SENTINEL_DASHBOARD_HOST", "127.0.0.1"))
@@ -283,7 +388,14 @@ def main() -> int:
         default=ROOT / "config" / "local-agents.example.json",
         help="JSON config used only to register missing local agents",
     )
+    parser.add_argument("--approval-config", type=Path, help="Trusted public keys and scopes")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--approved-operation", type=Path, help="Run a signed local operation file")
+    mode.add_argument("--kafka-consumer-config", type=Path, help="Run a Kafka intake coordinator")
+    mode.add_argument("--resume-recovery", action="store_true", help="Resume interrupted recovery records")
     args = parser.parse_args()
+    if args.approved_operation and not args.approval_config:
+        parser.error("--approved-operation requires --approval-config")
     if args.batch_size <= 0 or args.max_wait_seconds <= 0:
         parser.error("--batch-size and --max-wait-seconds must be greater than zero")
     if not 0 <= args.port <= 65535:
@@ -297,6 +409,7 @@ def main() -> int:
     audit = PersistentAuditTrail(args.state_dir / "audit-trail.sqlite3")
     server = None
     interaction_store = None
+    approval_engine = None
     runtime = None
     try:
         encryption_key_hex = os.getenv("SENTINEL_INTERACTION_ENCRYPTION_KEY")
@@ -325,15 +438,41 @@ def main() -> int:
         else:
             logging.info("Agent interactions disabled; set SENTINEL_INTERACTION_ENCRYPTION_KEY to enable them")
 
+        if args.approval_config and interaction_store is None:
+            parser.error("--approval-config requires an encrypted interaction store")
         inserted = seed_missing_agents(registry, args.config.resolve())
         logging.info("Loaded registry; newly registered local agents=%d", inserted)
+        if args.approval_config:
+            try:
+                approval_engine = load_approval_engine(args.approval_config, registry, args.state_dir)
+            except (OSError, TypeError, ValueError):
+                parser.error("Invalid approval configuration")
         runtime = AuditedLocalSentinelRuntime(
             registry,
             audit,
             batch_size=args.batch_size,
             max_wait_seconds=args.max_wait_seconds,
             interaction_store=interaction_store,
+            approval_security_engine=approval_engine,
         )
+        if args.approved_operation:
+            try:
+                return run_operation_file(runtime, args.approved_operation)
+            except (OSError, TypeError, ValueError):
+                parser.error("Invalid approved-operation file")
+        if args.kafka_consumer_config:
+            try:
+                run_kafka_coordinator(runtime, args.kafka_consumer_config)
+            except KafkaUnavailable as exc:
+                parser.error(str(exc))
+            return 0
+        if args.resume_recovery:
+            recoveries = runtime.pipeline.recovery_manager.resume_pending_recoveries()
+            outcomes = {runtime_id: record.to_dict() for runtime_id, record in recoveries.items()}
+            if outcomes:
+                audit.record({"event_type": "RECOVERY_RESUME", "outcomes": outcomes})
+            print(json.dumps(outcomes, sort_keys=True))
+            return int(any(record.state.value == "FAILED" for record in recoveries.values()))
 
         def audit_http_rejection(status: int, error_code: str) -> None:
             allowed_rejections = {
@@ -394,6 +533,8 @@ def main() -> int:
                 interaction_store.close()
             except Exception as exc:
                 logging.error("interaction_store_close_error error_type=%s", type(exc).__name__)
+        if approval_engine is not None:
+            approval_engine.close()
         audit.close()
         registry.close()
     return 0

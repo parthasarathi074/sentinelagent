@@ -24,7 +24,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 
-from .models import AgentStatus, utc_now
+from .models import AgentStatus
 from .registry import AgentRegistry
 
 

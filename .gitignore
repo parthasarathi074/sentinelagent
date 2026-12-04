@@ -39,6 +39,7 @@ logs/
 outputs/
 artifacts/
 mlruns/
+experiment_results/
 *.db
 *.sqlite
 *.sqlite3

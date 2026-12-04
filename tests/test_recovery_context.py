@@ -17,7 +17,6 @@ from sentinelagent.policy import PolicyAction, PolicyDecision  # noqa: E402
 from sentinelagent.recovery_context import (  # noqa: E402
     RecoveryContextError,
     RecoveryContextIntegrityError,
-    VerifiedRecoveryContextBuilder,
 )
 from sentinelagent.registry import AgentRegistry  # noqa: E402
 

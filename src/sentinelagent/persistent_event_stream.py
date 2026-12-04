@@ -9,6 +9,7 @@ Event state transitions and lifecycle audit records are committed atomically.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import time
@@ -30,12 +31,14 @@ class PersistentEventStream:
         audit_event_factory: (
             Callable[[dict[str, Any]], dict[str, Any] | None] | None
         ) = None,
+        analysis_audit_factory: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     ) -> None:
         self.database_path = str(database_path)
         self._clock = clock
         self._active_batches: dict[int, str] = {}
         self._audit_trail = audit_trail
         self._audit_event_factory = audit_event_factory
+        self._analysis_audit_factory = analysis_audit_factory
         self._owns_connection = audit_trail is None
         # Share the audit lock whenever both components use one SQLite connection.
         self._connection_lock = (
@@ -179,6 +182,17 @@ class PersistentEventStream:
                 )
                 """
             )
+            self._connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS event_receipts (
+                    source TEXT NOT NULL,
+                    receipt_id TEXT NOT NULL,
+                    event_digest TEXT NOT NULL,
+                    sequence_number INTEGER NOT NULL REFERENCES events(sequence_number),
+                    PRIMARY KEY (source, receipt_id)
+                )
+                """
+            )
 
     def _recover_in_flight_batches(self) -> None:
         """Restore interrupted batches and audit recovery atomically."""
@@ -217,14 +231,20 @@ class PersistentEventStream:
         self,
         event: Any,
         audit_event: dict[str, Any] | None = None,
+        *,
+        receipt: tuple[str, str] | None = None,
     ) -> int:
         """Persist an event and its required audit record atomically."""
         event_json = json.dumps(
             event,
             ensure_ascii=False,
             allow_nan=False,
+            sort_keys=receipt is not None,
         )
         created_at = float(self._clock())
+        event_digest = (
+            hashlib.sha256(event_json.encode("utf-8")).hexdigest() if receipt else None
+        )
 
         if audit_event is not None and self._audit_trail is None:
             raise ValueError(
@@ -240,6 +260,16 @@ class PersistentEventStream:
             )
 
         with self._transaction():
+            if receipt is not None:
+                previous = self._connection.execute(
+                    "SELECT event_digest, sequence_number FROM event_receipts "
+                    "WHERE source = ? AND receipt_id = ?",
+                    receipt,
+                ).fetchone()
+                if previous is not None:
+                    if previous["event_digest"] != event_digest:
+                        raise ValueError("Event receipt conflicts with stored content")
+                    return int(previous["sequence_number"])
             cursor = self._connection.execute(
                 """
                 INSERT INTO events (event_json, created_at)
@@ -255,6 +285,11 @@ class PersistentEventStream:
                 )
 
             sequence_number = int(cursor.lastrowid)
+            if receipt is not None:
+                self._connection.execute(
+                    "INSERT INTO event_receipts VALUES (?, ?, ?, ?)",
+                    (*receipt, event_digest, sequence_number),
+                )
 
         return sequence_number
 
@@ -543,8 +578,21 @@ class PersistentEventStream:
 
         self._active_batches.pop(id(batch), None)
 
-    def acknowledge_batch(self, batch: list[Any]) -> None:
+    def acknowledge_analysis(self, batch: list[Any], result: dict[str, Any]) -> None:
+        """Acknowledge a batch together with its configured analysis audit summary."""
+        audit_event = (
+            self._analysis_audit_factory(result)
+            if self._audit_trail is not None and self._analysis_audit_factory is not None
+            else None
+        )
+        self.acknowledge_batch(batch, audit_event=audit_event)
+
+    def acknowledge_batch(
+        self, batch: list[Any], *, audit_event: dict[str, Any] | None = None
+    ) -> None:
         """Mark a successfully processed batch as completed."""
+        if audit_event is not None and self._audit_trail is None:
+            raise ValueError("audit_event requires a configured PersistentAuditTrail")
         if not batch:
             return
 
@@ -582,6 +630,10 @@ class PersistentEventStream:
                 batch_id=batch_id,
                 event_count=len(batch),
             )
+            if audit_event is not None:
+                self._audit_trail.record_in_transaction(
+                    self._connection, {**audit_event, "batch_id": batch_id}
+                )
 
         # Keep batch_events and the acknowledged batch for audit history.
         self._active_batches.pop(id(batch), None)

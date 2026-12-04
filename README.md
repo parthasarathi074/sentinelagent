@@ -81,7 +81,7 @@ Python 3.13 or newer is required.
 
 ### Install the package and test dependencies
 
-The project declares no runtime dependencies. Install the package in editable mode with its test dependencies:
+Install the package and its test dependencies in editable mode. The package uses `cryptography` for protected interaction storage and signature verification.
 
 ```powershell
 python -m pip install -e ".[test]"
@@ -130,6 +130,7 @@ For development and contribution instructions, see:
 - [Contribution guidelines](CONTRIBUTING.md)
 - [Event stream architecture](docs/event-stream-architecture.md)
 - [Persistent audit trail](docs/persistent-audit-trail.md)
+- [Audited runtime, Kafka intake, and evaluation](docs/audited-runtime-operations.md)
 - [Production deployment and limitations](docs/production-deployment.md)
 
 ### Developer commands
