@@ -9,7 +9,7 @@ version = "0.1.0"
 description = "Prototype security framework for multi-agent data pipelines"
 readme = "README.md"
 requires-python = ">=3.13"
-dependencies = []
+dependencies = ["cryptography>=46.0.0"]
 
 [project.optional-dependencies]
 test = [

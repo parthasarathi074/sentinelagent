@@ -5,6 +5,25 @@ from sentinelagent.interaction_graph import InteractionGraph
 from sentinelagent.collusion import CollusionAssessor
 
 
+# Rejections caused by malformed/stale workflow context are recorded but
+# are not treated as suspicious approval behaviour by themselves.
+_SUSPICIOUS_APPROVAL_DENIAL_REASONS = frozenset({
+    "INVALID_APPROVAL",
+    "INVALID_SIGNATURE",
+    "UNTRUSTED_ISSUER",
+    "UNKNOWN_ISSUER",
+    "ISSUER_NOT_ACTIVE",
+    "ISSUER_NOT_AUTHORIZED",
+    "UNKNOWN_SUBJECT",
+    "SUBJECT_NOT_ACTIVE",
+    "SELF_APPROVAL_NOT_ALLOWED",
+    "OPERATION_NOT_AUTHORIZED",
+    "OPERATION_MISMATCH",
+    "REPLAYED",
+    "INVALID_VALIDITY_WINDOW",
+})
+
+
 def _parse_timestamp(timestamp: str) -> datetime:
     """Parse an ISO 8601 timestamp and normalize it to UTC.
 
@@ -20,6 +39,7 @@ def _parse_timestamp(timestamp: str) -> datetime:
     return parsed.astimezone(timezone.utc)
 
 
+# APPROVAL_BEHAVIOR_ANALYSIS_V1
 class AnalysisEngine:
     """
     Produces structured evidence from a completed batch of security events.
@@ -52,6 +72,12 @@ class AnalysisEngine:
         runtime_activity_windows: dict[str, dict[str, str]] = {}
         event_ids: list[str] = []
         invalid_events = 0
+        response_event_count = 0
+        approval_event_count = 0
+        approval_decisions_by_issuer: dict[str, dict[str, int]] = {}
+        approval_denials_by_reason: dict[str, int] = {}
+        suspicious_denials_by_issuer: dict[str, int] = {}
+        suspicious_denials_by_issuer_subject: dict[str, dict[str, int]] = {}
 
         for event in batch:
             if not isinstance(event, dict):
@@ -64,6 +90,49 @@ class AnalysisEngine:
                 invalid_events += 1
             else:
                 event_ids.append(event_id)
+
+            event_type = event.get("event_type")
+            if event_type == "APPROVAL_VERIFICATION":
+                # Approval decisions are security evidence, not ordinary agent
+                # messages. Keep them separate from the communication graph.
+                issuer_runtime_id = event.get("issuer_runtime_id")
+                subject_runtime_id = event.get("subject_runtime_id")
+                decision = event.get("decision")
+                reason = event.get("decision_reason", event.get("reason"))
+                if (
+                    not isinstance(issuer_runtime_id, str)
+                    or not issuer_runtime_id.strip()
+                    or not isinstance(subject_runtime_id, str)
+                    or not subject_runtime_id.strip()
+                    or not isinstance(decision, str)
+                    or decision not in ("ALLOW", "DENY")
+                    or not isinstance(reason, str)
+                    or not reason.strip()
+                ):
+                    invalid_events += 1
+                    continue
+
+                approval_event_count += 1
+                issuer_decisions = approval_decisions_by_issuer.setdefault(
+                    issuer_runtime_id, {"ALLOW": 0, "DENY": 0}
+                )
+                issuer_decisions[decision] += 1
+
+                if decision == "DENY":
+                    approval_denials_by_reason[reason] = (
+                        approval_denials_by_reason.get(reason, 0) + 1
+                    )
+                    if reason in _SUSPICIOUS_APPROVAL_DENIAL_REASONS:
+                        suspicious_denials_by_issuer[issuer_runtime_id] = (
+                            suspicious_denials_by_issuer.get(issuer_runtime_id, 0) + 1
+                        )
+                        subject_counts = suspicious_denials_by_issuer_subject.setdefault(
+                            issuer_runtime_id, {}
+                        )
+                        subject_counts[subject_runtime_id] = (
+                            subject_counts.get(subject_runtime_id, 0) + 1
+                        )
+                continue
 
             source_runtime_id = event.get("source_runtime_id")
             if "source_runtime_id" not in event:
@@ -88,13 +157,19 @@ class AnalysisEngine:
                 if isinstance(target_agent, dict):
                     target_runtime_id = target_agent.get("runtime_id")
 
+            is_response_event = event.get("action") == "RETURN_RESPONSE"
+            if is_response_event:
+                response_event_count += 1
+
             if target_runtime_id is not None:
                 if (
                     not isinstance(target_runtime_id, str)
                     or not target_runtime_id.strip()
                 ):
                     invalid_events += 1
-                else:
+                elif not is_response_event:
+                    # A gateway response is part of the same exchange, not
+                    # an independently initiated reciprocal interaction.
                     interactions = runtime_target_interactions.setdefault(
                         source_runtime_id, {}
                     )
@@ -238,7 +313,7 @@ class AnalysisEngine:
                 "reasons": reasons,
             }
 
-        return {
+        result = {
             "event_count": len(batch),
             "event_ids": event_ids,
             "invalid_events": invalid_events,
@@ -252,6 +327,19 @@ class AnalysisEngine:
             "runtime_event_rates": runtime_event_rates,
             "runtime_risk_assessments": runtime_risk_assessments,
         }
+        if response_event_count:
+            result["response_event_count"] = response_event_count
+        if approval_event_count:
+            result["approval_behavior"] = {
+                "event_count": approval_event_count,
+                "decisions_by_issuer": approval_decisions_by_issuer,
+                "denials_by_reason": approval_denials_by_reason,
+                "suspicious_denials_by_issuer": suspicious_denials_by_issuer,
+                "suspicious_denials_by_issuer_subject": (
+                    suspicious_denials_by_issuer_subject
+                ),
+            }
+        return result
 
 
 if __name__ == "__main__":

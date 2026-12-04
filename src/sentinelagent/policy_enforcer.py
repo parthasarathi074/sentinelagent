@@ -1,4 +1,6 @@
-﻿from sentinelagent.models import AgentStatus
+﻿from collections.abc import Callable
+
+from sentinelagent.models import AgentStatus
 from sentinelagent.policy import PolicyAction, PolicyDecision
 from sentinelagent.registry import AgentRegistry
 from sentinelagent.replacement import RuntimeReplacementManager
@@ -7,10 +9,16 @@ from sentinelagent.replacement import RuntimeReplacementManager
 class PolicyEnforcer:
     """Apply policy decisions to the agent registry."""
 
-    def __init__(self, registry: AgentRegistry) -> None:
+    def __init__(
+        self,
+        registry: AgentRegistry,
+        *,
+        on_replacement: Callable[[str, str], None] | None = None,
+    ) -> None:
         self.registry = registry
         self.replacement_manager = RuntimeReplacementManager(registry)
         self.replacement_runtime_ids: dict[str, str] = {}
+        self.on_replacement = on_replacement
 
     def enforce(
         self,
@@ -68,6 +76,10 @@ class PolicyEnforcer:
                 self.replacement_runtime_ids[runtime_agent_id] = (
                     replacement_runtime_id
                 )
+                if self.on_replacement is not None:
+                    self.on_replacement(
+                        runtime_agent_id, replacement_runtime_id
+                    )
                 applied[runtime_agent_id] = PolicyAction.QUARANTINE.value
                 continue
 

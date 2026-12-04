@@ -136,3 +136,125 @@ def test_error_audit_failure_does_not_hide_original_authorization_error(
     finally:
         audit.close()
         registry.close()
+def test_interaction_failure_is_durably_stored_and_audited(tmp_path):
+    from sentinelagent.models import utc_now
+
+    registry = AgentRegistry(database_path=tmp_path / "registry.sqlite3")
+    audit = PersistentAuditTrail(tmp_path / "audit.sqlite3")
+
+    seed_missing_agents(
+        registry,
+        ROOT / "config" / "local-agents.example.json",
+    )
+    runtime = AuditedLocalSentinelRuntime(registry, audit)
+
+    failure_event = {
+        "event_id": "failure-event-001",
+        "event_type": "AGENT_EXECUTION_FAILED",
+        "schema_version": "1.0",
+        "timestamp": utc_now(),
+        "request_id": "failure-request-001",
+        "trace_id": "failure-trace-001",
+        "edge_id": "edge-agent-A-agent-B",
+        "source_agent": {
+            "runtime_id": "runtime-A-001",
+        },
+        "target_agent": {
+            "runtime_id": "runtime-B-001",
+        },
+        "payload_hash": "example-payload-hash",
+        "failure_stage": "AGENT_EXECUTION",
+        "failure_type": "RuntimeError",
+        "request_body": "SECRET_REQUEST_BODY",
+        "exception_message": "SECRET_EXCEPTION_MESSAGE",
+    }
+
+    try:
+        event_stream = runtime.pipeline.event_stream
+
+        sequence = event_stream.publish(failure_event)
+
+        assert sequence > 0
+        assert event_stream.size() == 1
+
+        records = audit.list_recent()
+        assert len(records) == 1
+
+        record = records[0]
+        assert record["event_type"] == "AGENT_EXECUTION_FAILED"
+        assert record["request_id"] == "failure-request-001"
+        assert record["trace_id"] == "failure-trace-001"
+        assert record["source_runtime_id"] == "runtime-A-001"
+        assert record["target_runtime_id"] == "runtime-B-001"
+        assert record["failure_stage"] == "AGENT_EXECUTION"
+        assert record["failure_type"] == "RuntimeError"
+        assert record["payload_hash"] == "example-payload-hash"
+
+        serialized = json.dumps(records)
+        assert "SECRET_REQUEST_BODY" not in serialized
+        assert "SECRET_EXCEPTION_MESSAGE" not in serialized
+
+        assert audit.verify_integrity()
+
+    finally:
+        audit.close()
+        registry.close()
+
+
+def test_interaction_failure_event_and_audit_are_atomic(
+    tmp_path,
+    monkeypatch,
+):
+    from sentinelagent.models import utc_now
+
+    registry = AgentRegistry(database_path=tmp_path / "registry.sqlite3")
+    audit = PersistentAuditTrail(tmp_path / "audit.sqlite3")
+
+    seed_missing_agents(
+        registry,
+        ROOT / "config" / "local-agents.example.json",
+    )
+    runtime = AuditedLocalSentinelRuntime(registry, audit)
+
+    def fail_record_in_transaction(connection, event):
+        raise OSError("simulated failure audit write")
+
+    monkeypatch.setattr(
+        audit,
+        "record_in_transaction",
+        fail_record_in_transaction,
+    )
+
+    failure_event = {
+        "event_id": "failure-event-atomic",
+        "event_type": "AGENT_EXECUTION_TIMEOUT",
+        "schema_version": "1.0",
+        "timestamp": utc_now(),
+        "request_id": "failure-request-atomic",
+        "trace_id": "failure-trace-atomic",
+        "edge_id": "edge-agent-A-agent-B",
+        "source_agent": {
+            "runtime_id": "runtime-A-001",
+        },
+        "target_agent": {
+            "runtime_id": "runtime-B-001",
+        },
+        "payload_hash": "atomic-payload-hash",
+        "failure_stage": "AGENT_EXECUTION",
+        "failure_type": "TimeoutError",
+    }
+
+    try:
+        event_stream = runtime.pipeline.event_stream
+
+        with pytest.raises(OSError, match="simulated failure audit write"):
+            event_stream.publish(failure_event)
+
+        # The SQLite transaction must roll back both writes.
+        assert event_stream.size() == 0
+        assert audit.list_recent() == []
+        assert audit.verify_integrity()
+
+    finally:
+        audit.close()
+        registry.close()

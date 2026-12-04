@@ -3,10 +3,25 @@ from __future__ import annotations
 import json
 import sqlite3
 from copy import deepcopy
+from functools import wraps
 from pathlib import Path
+from threading import Condition, RLock
 from typing import Dict
 
 from .models import AgentRecord, AgentStatus, utc_now
+
+
+def _registry_synchronized(method):
+    """Serialize registry operations through its re-entrant lifecycle lock."""
+    @wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._execution_condition:
+            return method(self, *args, **kwargs)
+    return wrapper
+
+
+class AgentExecutionNotAllowedError(RuntimeError):
+    """Raised when a runtime cannot begin a new execution."""
 
 
 class AgentRegistry:
@@ -25,12 +40,16 @@ class AgentRegistry:
         self._agents: Dict[str, AgentRecord] = {}
         self._connection: sqlite3.Connection | None = None
 
+        # Coordinate execution starts and agent lifecycle transitions.
+        self._execution_condition = Condition(RLock())
+        self._active_executions: dict[str, int] = {}
+
         if database_path is not None:
             path = str(database_path)
             if path != ":memory:":
                 Path(path).parent.mkdir(parents=True, exist_ok=True)
 
-            self._connection = sqlite3.connect(path)
+            self._connection = sqlite3.connect(path, check_same_thread=False)
             self._connection.row_factory = sqlite3.Row
 
             try:
@@ -120,6 +139,7 @@ class AgentRegistry:
 
         self._agents = loaded
 
+    @_registry_synchronized
     def _save_agent(self, agent: AgentRecord) -> None:
         if self._connection is None:
             return
@@ -136,6 +156,7 @@ class AgentRegistry:
                 (agent.runtime_agent_id, record_json),
             )
 
+    @_registry_synchronized
     def register(self, agent: AgentRecord) -> AgentRecord:
         stored_agent = deepcopy(agent)
 
@@ -162,6 +183,38 @@ class AgentRegistry:
         self._agents[stored_agent.runtime_agent_id] = stored_agent
         return deepcopy(stored_agent)
 
+    def begin_execution(self, runtime_agent_id: str) -> None:
+        """Reserve an execution slot only while the runtime is ACTIVE."""
+        with self._execution_condition:
+            agent = self._get_internal(runtime_agent_id)
+
+            if agent.status != AgentStatus.ACTIVE:
+                raise AgentExecutionNotAllowedError(
+                    f"Agent runtime is not ACTIVE: {runtime_agent_id}"
+                )
+
+            self._active_executions[runtime_agent_id] = (
+                self._active_executions.get(runtime_agent_id, 0) + 1
+            )
+
+    def end_execution(self, runtime_agent_id: str) -> None:
+        """Release an execution slot and wake waiting quarantine operations."""
+        with self._execution_condition:
+            active_count = self._active_executions.get(runtime_agent_id, 0)
+
+            if active_count <= 0:
+                raise RuntimeError(
+                    f"No active execution exists for {runtime_agent_id}"
+                )
+
+            if active_count == 1:
+                del self._active_executions[runtime_agent_id]
+            else:
+                self._active_executions[runtime_agent_id] = active_count - 1
+
+            self._execution_condition.notify_all()
+
+    @_registry_synchronized
     def get(self, runtime_agent_id: str) -> AgentRecord:
         try:
             return deepcopy(self._agents[runtime_agent_id])
@@ -170,9 +223,11 @@ class AgentRegistry:
                 f"Unknown runtime agent: {runtime_agent_id}"
             ) from exc
 
+    @_registry_synchronized
     def all_agents(self) -> list[AgentRecord]:
         return deepcopy(list(self._agents.values()))
 
+    @_registry_synchronized
     def get_active_runtime(
         self,
         logical_agent_id: str,
@@ -186,76 +241,87 @@ class AgentRegistry:
         return None
 
     def activate(self, runtime_agent_id: str) -> AgentRecord:
-        agent = self._get_internal(runtime_agent_id)
+        with self._execution_condition:
+            agent = self._get_internal(runtime_agent_id)
 
-        active_runtime = self.get_active_runtime(agent.logical_agent_id)
-        if (
-            active_runtime is not None
-            and active_runtime.runtime_agent_id != runtime_agent_id
-        ):
-            raise ValueError(
-                f"Cannot activate {runtime_agent_id}; "
-                f"{active_runtime.runtime_agent_id} is already ACTIVE."
-            )
+            active_runtime = self.get_active_runtime(agent.logical_agent_id)
+            if (
+                active_runtime is not None
+                and active_runtime.runtime_agent_id != runtime_agent_id
+            ):
+                raise ValueError(
+                    f"Cannot activate {runtime_agent_id}; "
+                    f"{active_runtime.runtime_agent_id} is already ACTIVE."
+                )
 
-        if agent.status == AgentStatus.QUARANTINED:
-            raise ValueError(
-                "A quarantined runtime cannot be directly reactivated."
-            )
+            if agent.status == AgentStatus.QUARANTINED:
+                raise ValueError(
+                    "A quarantined runtime cannot be directly reactivated."
+                )
 
-        previous_status = agent.status
-        previous_activated_at = agent.activated_at
+            previous_status = agent.status
+            previous_activated_at = agent.activated_at
 
-        agent.status = AgentStatus.ACTIVE
-        if agent.activated_at is None:
-            agent.activated_at = utc_now()
+            agent.status = AgentStatus.ACTIVE
+            if agent.activated_at is None:
+                agent.activated_at = utc_now()
 
-        try:
-            self._save_agent(agent)
-        except Exception:
-            agent.status = previous_status
-            agent.activated_at = previous_activated_at
-            raise
+            try:
+                self._save_agent(agent)
+            except Exception:
+                agent.status = previous_status
+                agent.activated_at = previous_activated_at
+                raise
 
-        return deepcopy(agent)
+            return deepcopy(agent)
 
     def mark_suspicious(self, runtime_agent_id: str) -> AgentRecord:
-        agent = self._get_internal(runtime_agent_id)
+        with self._execution_condition:
+            agent = self._get_internal(runtime_agent_id)
 
-        if agent.status == AgentStatus.QUARANTINED:
-            raise ValueError(
-                "A quarantined runtime cannot become SUSPICIOUS."
-            )
+            if agent.status == AgentStatus.QUARANTINED:
+                raise ValueError(
+                    "A quarantined runtime cannot become SUSPICIOUS."
+                )
 
-        previous_status = agent.status
-        agent.status = AgentStatus.SUSPICIOUS
-        try:
-            self._save_agent(agent)
-        except Exception:
-            agent.status = previous_status
-            raise
+            previous_status = agent.status
+            agent.status = AgentStatus.SUSPICIOUS
+            try:
+                self._save_agent(agent)
+            except Exception:
+                agent.status = previous_status
+                raise
 
-        return deepcopy(agent)
+            return deepcopy(agent)
 
     def quarantine(self, runtime_agent_id: str) -> AgentRecord:
-        agent = self._get_internal(runtime_agent_id)
+        with self._execution_condition:
+            agent = self._get_internal(runtime_agent_id)
 
-        previous_status = agent.status
-        previous_timestamp = agent.quarantined_at
+            previous_status = agent.status
+            previous_timestamp = agent.quarantined_at
 
-        agent.status = AgentStatus.QUARANTINED
-        if agent.quarantined_at is None:
-            agent.quarantined_at = utc_now()
+            if agent.status != AgentStatus.QUARANTINED:
+                # Deny new execution starts before waiting for existing work.
+                agent.status = AgentStatus.QUARANTINED
+                if agent.quarantined_at is None:
+                    agent.quarantined_at = utc_now()
 
-        try:
-            self._save_agent(agent)
-        except Exception:
-            agent.status = previous_status
-            agent.quarantined_at = previous_timestamp
-            raise
+                try:
+                    self._save_agent(agent)
+                except Exception:
+                    agent.status = previous_status
+                    agent.quarantined_at = previous_timestamp
+                    self._execution_condition.notify_all()
+                    raise
 
-        return deepcopy(agent)
+            # Existing handlers may finish, but no new handler can start.
+            while self._active_executions.get(runtime_agent_id, 0) > 0:
+                self._execution_condition.wait()
 
+            return deepcopy(agent)
+
+    @_registry_synchronized
     def create_replacement(
         self,
         quarantined_runtime_id: str,
@@ -336,6 +402,7 @@ class AgentRegistry:
 
         return deepcopy(replacement)
 
+    @_registry_synchronized
     def is_authorized(
         self,
         source_runtime_id: str,
@@ -379,6 +446,7 @@ class AgentRegistry:
                 f"Unknown runtime agent: {runtime_agent_id}"
             ) from exc
 
+    @_registry_synchronized
     def close(self) -> None:
         """Close the optional persistent database connection."""
         if self._connection is not None:

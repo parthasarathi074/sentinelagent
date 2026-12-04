@@ -1,4 +1,5 @@
 import logging
+from pathlib import Path
 from typing import Any
 
 from sentinelagent.analysis import AnalysisEngine
@@ -29,6 +30,7 @@ class AnalysisPipeline:
         event_stream: Any | None = None,
         batch_size: int = 100,
         max_wait_seconds: float = 1.0,
+        recovery_database_path: str | Path | None = None,
     ) -> None:
         self.analysis_engine = AnalysisEngine()
         self.cross_batch_analyzer = CrossBatchAnalyzer()
@@ -39,7 +41,9 @@ class AnalysisPipeline:
             PolicyEnforcer(registry) if registry is not None else None
         )
         self.recovery_manager = (
-            PipelineRecoveryManager(registry)
+            PipelineRecoveryManager(
+                registry, database_path=recovery_database_path
+            )
             if registry is not None
             else None
         )
@@ -110,9 +114,17 @@ class AnalysisPipeline:
             batch_id=batch_id,
         )
 
-        cross_batch_risk_assessments = self.cross_batch_analyzer.snapshot().get(
+        cross_batch_snapshot = self.cross_batch_analyzer.snapshot()
+        cross_batch_risk_assessments = cross_batch_snapshot.get(
             "runtime_risk_assessments", {}
         )
+        for evidence_key in (
+            "response_event_count",
+            "approval_behavior",
+            "approval_coordination_assessment",
+        ):
+            if evidence_key in cross_batch_snapshot:
+                analysis_result[evidence_key] = cross_batch_snapshot[evidence_key]
         analysis_result["cross_batch_risk_assessments"] = (
             cross_batch_risk_assessments
         )

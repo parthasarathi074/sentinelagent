@@ -9,6 +9,7 @@ import hashlib
 import json
 import sqlite3
 import threading
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
@@ -173,6 +174,52 @@ class PersistentAuditTrail:
             })
             records.append(record)
         return records
+
+    def list_for_request_ids(
+        self, request_ids: Collection[str]
+    ) -> list[dict[str, Any]]:
+        """Return matching events only after verifying the entire hash chain."""
+        if isinstance(request_ids, (str, bytes)) or not isinstance(request_ids, Collection):
+            raise TypeError("request_ids must be a collection of non-empty strings")
+        requested = set(request_ids)
+        if any(not isinstance(item, str) or not item.strip() for item in requested):
+            raise ValueError("request_ids must contain only non-empty strings")
+        if not requested:
+            return []
+
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT audit_id, captured_at, event_json, previous_hash, event_hash
+                FROM audit_entries ORDER BY audit_id ASC
+                """
+            ).fetchall()
+
+        previous_hash = _GENESIS_HASH
+        matches: list[dict[str, Any]] = []
+        for audit_id, captured_at, event_json, stored_previous, stored_hash in rows:
+            if stored_previous != previous_hash or _entry_hash(previous_hash, event_json) != stored_hash:
+                raise ValueError("Audit trail integrity check failed")
+            try:
+                event = json.loads(event_json)
+            except (TypeError, json.JSONDecodeError) as exc:
+                raise ValueError("Audit trail integrity check failed") from exc
+            if (
+                not isinstance(event, dict)
+                or event.get("captured_at") != captured_at
+            ):
+                raise ValueError("Audit trail integrity check failed")
+            event_request_id = event.get("request_id")
+            if isinstance(event_request_id, str) and event_request_id in requested:
+                matches.append({
+                    **event,
+                    "audit_id": int(audit_id),
+                    "captured_at": captured_at,
+                    "previous_hash": stored_previous,
+                    "event_hash": stored_hash,
+                })
+            previous_hash = stored_hash
+        return matches
 
     def verify_integrity(self) -> bool:
         """Verify row order, predecessor links, and every event hash."""

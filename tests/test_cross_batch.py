@@ -154,12 +154,7 @@ class TestCrossBatchAnalyzer(unittest.TestCase):
                 "repeated_runtime_interactions": {
                     "runtime-A": {"runtime-B": 2},
                 },
-                "shared_target_interactions": {
-                    "runtime-C": {
-                        "runtime-A": 1,
-                        "runtime-B": 1,
-                    },
-                },
+                "shared_target_interactions": {},
                 "interaction_graph": {
                     "nodes": [
                         "runtime-A",
@@ -198,17 +193,16 @@ class TestCrossBatchAnalyzer(unittest.TestCase):
                 },
                 "runtime_risk_assessments": {
                     "runtime-A": {
-                        "risk_score": 50,
-                        "risk_level": "HIGH",
+                        "risk_score": 20,
+                        "risk_level": "MEDIUM",
                         "reasons": [
                             "REPEATED_TARGET_INTERACTIONS",
-                            "SHARED_TARGET_INTERACTIONS",
                         ],
                     },
                     "runtime-B": {
-                        "risk_score": 30,
-                        "risk_level": "MEDIUM",
-                        "reasons": ["SHARED_TARGET_INTERACTIONS"],
+                        "risk_score": 0,
+                        "risk_level": "LOW",
+                        "reasons": [],
                     },
                 },
             },

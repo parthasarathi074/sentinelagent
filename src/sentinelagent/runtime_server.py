@@ -8,15 +8,31 @@ from __future__ import annotations
 
 import json
 import logging
+from pathlib import Path
+from collections.abc import Mapping
 from http.server import HTTPServer
 from typing import Any, Callable
 from urllib.parse import urlparse
+from uuid import uuid4
 
+from sentinelagent.agent_runtime import AgentExecutor
 from sentinelagent.analysis_pipeline import AnalysisPipeline
+from sentinelagent.approval_security import Approval, ApprovalSecurityEngine
+from sentinelagent.interaction_gateway import InteractionGateway, InteractionResult
+from sentinelagent.interaction_store import InteractionStore
+from sentinelagent.orchestrator import (
+    ApprovedOperationResult,
+    LocalAgentOrchestrator,
+    MessageWorkflowResult,
+)
 from sentinelagent.dashboard import make_handler
 from sentinelagent.live_dashboard import LiveDashboardSnapshotProvider
-from sentinelagent.models import EdgeRequest
+from sentinelagent.models import AgentStatus, EdgeRequest
 from sentinelagent.registry import AgentRegistry
+from sentinelagent.temporary_agents import (
+    TEMPORARY_AGENT_HANDLERS,
+    TEMPORARY_AGENT_RESPONSE_PERMISSIONS,
+)
 
 logger = logging.getLogger(__name__)
 MAX_REQUEST_BYTES = 64 * 1024
@@ -45,6 +61,9 @@ class LocalSentinelRuntime:
         batch_size: int = 10,
         max_wait_seconds: float = 1.0,
         event_stream: Any | None = None,
+        interaction_store: InteractionStore | None = None,
+        approval_security_engine: ApprovalSecurityEngine | None = None,
+        recovery_database_path: str | Path | None = None,
     ) -> None:
         if batch_size <= 0:
             raise ValueError("batch_size must be greater than zero")
@@ -58,10 +77,221 @@ class LocalSentinelRuntime:
             event_stream=event_stream,
             batch_size=batch_size,
             max_wait_seconds=max_wait_seconds,
+            recovery_database_path=recovery_database_path,
         )
         self.dashboard_provider = LiveDashboardSnapshotProvider(
             self.pipeline,
             self.registry,
+        )
+        self.interaction_store = interaction_store
+        self.approval_security_engine = approval_security_engine
+        self.agent_executor: AgentExecutor | None = None
+        self.interaction_gateway: InteractionGateway | None = None
+        if interaction_store is not None:
+            self._configure_agent_interactions()
+        if (
+            self.agent_executor is not None
+            and self.pipeline.policy_enforcer is not None
+        ):
+            self.pipeline.policy_enforcer.on_replacement = (
+                self._on_runtime_replacement
+            )
+        self.agent_orchestrator: LocalAgentOrchestrator | None = None
+        if self.agent_executor is not None:
+            self.agent_orchestrator = LocalAgentOrchestrator(
+                registry=self.registry,
+                executor=self.agent_executor,
+                interaction_submitter=self.submit_agent_interaction,
+                approval_security_engine=self.approval_security_engine,
+                approval_event_sink=(
+                    self.pipeline.event_stream.publish
+                    if self.approval_security_engine is not None
+                    else None
+                ),
+            )
+
+    def _configure_agent_interactions(self) -> None:
+        """Wire supported temporary handlers into the shared Sentinel pipeline."""
+        edge = self.pipeline.sentinel_edge
+        if edge is None:
+            raise RuntimeError("An AgentRegistry is required for agent interactions")
+
+        self.agent_executor = AgentExecutor(self.registry)
+        self._refresh_agent_interactions(initial=True)
+
+    def _refresh_agent_interactions(self, *, initial: bool = False) -> None:
+        """Synchronize handlers and trusted pairs with active registry runtimes."""
+        if self.agent_executor is None:
+            return
+
+        agents = self.registry.all_agents()
+        executor = self.agent_executor
+
+        # Remove handlers belonging to quarantined or otherwise inactive runtimes.
+        for runtime_id in executor.registered_runtime_ids:
+            try:
+                runtime_record = self.registry.get(runtime_id)
+            except KeyError:
+                executor.unregister_handler(runtime_id)
+                continue
+            if runtime_record.status != AgentStatus.ACTIVE:
+                executor.unregister_handler(runtime_id)
+
+        handler_runtime_ids: set[str] = set()
+        for agent in agents:
+            if agent.status != AgentStatus.ACTIVE:
+                continue
+            handler = TEMPORARY_AGENT_HANDLERS.get(agent.role)
+            if handler is None:
+                continue
+            if agent.runtime_agent_id not in executor.registered_runtime_ids:
+                executor.register_handler(agent.runtime_agent_id, handler)
+            handler_runtime_ids.add(agent.runtime_agent_id)
+
+        response_permissions: dict[tuple[str, str], str] = {}
+        for source in agents:
+            if source.runtime_agent_id not in handler_runtime_ids:
+                continue
+            for target in agents:
+                if target.runtime_agent_id not in handler_runtime_ids:
+                    continue
+                if source.runtime_agent_id == target.runtime_agent_id:
+                    continue
+                if target.logical_agent_id not in source.allowed_targets:
+                    continue
+
+                response_permission = TEMPORARY_AGENT_RESPONSE_PERMISSIONS.get(
+                    target.role
+                )
+                if (
+                    response_permission is None
+                    or response_permission not in target.permissions
+                ):
+                    continue
+
+                response_permissions[
+                    (source.runtime_agent_id, target.runtime_agent_id)
+                ] = response_permission
+
+        if self.interaction_gateway is None:
+            if not response_permissions:
+                raise ValueError(
+                    "No supported temporary-agent interaction pairs were found in the registry"
+                )
+            edge = self.pipeline.sentinel_edge
+            if edge is None:
+                raise RuntimeError("An AgentRegistry is required for agent interactions")
+            self.interaction_gateway = InteractionGateway(
+                edge=edge,
+                executor=executor,
+                response_permissions=response_permissions,
+                interaction_event_sink=self.pipeline.event_stream.publish,
+                interaction_store=self.interaction_store,
+            )
+        else:
+            # An empty map fails closed if containment leaves no valid pairs.
+            self.interaction_gateway.replace_response_permissions(response_permissions)
+
+    def _on_runtime_replacement(
+        self, old_runtime_id: str, replacement_runtime_id: str
+    ) -> None:
+        """Refresh execution and gateway identity after registry replacement."""
+        if self.agent_executor is None or self.interaction_gateway is None:
+            return
+        replacement = self.registry.get(replacement_runtime_id)
+        if replacement.status != AgentStatus.ACTIVE:
+            raise RuntimeError("Replacement runtime is not ACTIVE")
+        self._refresh_agent_interactions()
+
+    def close(self) -> None:
+        """Close resources owned by the runtime (not injected stores)."""
+        if self.pipeline.recovery_manager is not None:
+            self.pipeline.recovery_manager.close()
+
+    def submit_agent_interaction(
+        self,
+        source_runtime_id: str,
+        target_runtime_id: str,
+        payload: Mapping[str, Any],
+        *,
+        requested_permission: str,
+        action: str = "SEND_MESSAGE",
+        request_id: str | None = None,
+        trace_id: str | None = None,
+        edge_id: str | None = None,
+        resource_id: str | None = None,
+    ) -> InteractionResult:
+        """
+        Submit an interaction from a trusted in-process orchestrator.
+
+        This is deliberately not exposed as an unauthenticated HTTP route.
+        The caller must obtain source identity from its trusted execution context.
+        """
+        if self.interaction_gateway is None:
+            raise RuntimeError(
+                "Agent interactions are disabled; configure an encrypted InteractionStore"
+            )
+
+        source = self.registry.get(source_runtime_id)
+        target = self.registry.get(target_runtime_id)
+        request = EdgeRequest(
+            request_id=request_id or str(uuid4()),
+            trace_id=trace_id or str(uuid4()),
+            edge_id=edge_id or f"edge-{source.logical_agent_id}-{target.logical_agent_id}",
+            source_runtime_id=source_runtime_id,
+            target_runtime_id=target_runtime_id,
+            action=action,
+            requested_permission=requested_permission,
+            resource_id=resource_id,
+        )
+        return self.interaction_gateway.exchange(request, payload)
+
+    def run_message_workflow(
+        self,
+        message: Any,
+        *,
+        request_id: str | None = None,
+        trace_id: str | None = None,
+        edge_id: str | None = None,
+        resource_id: str | None = None,
+    ) -> MessageWorkflowResult:
+        """Run the local ingest -> validator workflow through the gateway."""
+        if self.agent_orchestrator is None:
+            raise RuntimeError(
+                "Agent workflows are disabled; configure an encrypted InteractionStore"
+            )
+        return self.agent_orchestrator.run_message_workflow(
+            message,
+            request_id=request_id,
+            trace_id=trace_id,
+            edge_id=edge_id,
+            resource_id=resource_id,
+        )
+
+    def run_approved_operation(
+        self,
+        approval: Approval,
+        operation: Mapping[str, Any],
+        *,
+        requested_permission: str,
+        request_id: str,
+        trace_id: str,
+        edge_id: str | None = None,
+        resource_id: str | None = None,
+    ) -> ApprovedOperationResult:
+        """Execute an operation only after a signed approval is verified."""
+        if self.agent_orchestrator is None:
+            raise RuntimeError(
+                "Approved operations are disabled; configure an encrypted InteractionStore"
+            )
+        return self.agent_orchestrator.run_approved_operation(
+            approval,
+            operation,
+            requested_permission=requested_permission,
+            request_id=request_id,
+            trace_id=trace_id,
+            edge_id=edge_id,
+            resource_id=resource_id,
         )
 
     def submit_edge_request(self, payload: dict[str, Any]) -> dict[str, Any]:

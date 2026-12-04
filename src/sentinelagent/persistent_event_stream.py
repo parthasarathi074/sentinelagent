@@ -15,6 +15,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
+from threading import RLock
 from typing import Any, Callable
 
 
@@ -27,7 +28,7 @@ class PersistentEventStream:
         clock: Callable[[], float] = time.time,
         audit_trail: Any = None,
         audit_event_factory: (
-            Callable[[dict[str, Any]], dict[str, Any]] | None
+            Callable[[dict[str, Any]], dict[str, Any] | None] | None
         ) = None,
     ) -> None:
         self.database_path = str(database_path)
@@ -36,6 +37,10 @@ class PersistentEventStream:
         self._audit_trail = audit_trail
         self._audit_event_factory = audit_event_factory
         self._owns_connection = audit_trail is None
+        # Share the audit lock whenever both components use one SQLite connection.
+        self._connection_lock = (
+            audit_trail._lock if audit_trail is not None else RLock()
+        )
 
         if self.database_path != ":memory:":
             Path(self.database_path).parent.mkdir(
@@ -72,16 +77,7 @@ class PersistentEventStream:
     @contextmanager
     def _transaction(self):
         """Run database operations in an explicit SQLite transaction."""
-        lock = (
-            self._audit_trail._lock
-            if self._audit_trail is not None
-            else None
-        )
-
-        if lock is not None:
-            lock.acquire()
-
-        try:
+        with self._connection_lock:
             self._connection.execute("BEGIN IMMEDIATE")
 
             try:
@@ -94,9 +90,6 @@ class PersistentEventStream:
                     except sqlite3.Error:
                         pass
                 raise
-        finally:
-            if lock is not None:
-                lock.release()
 
     def _record_lifecycle_in_transaction(
         self,
@@ -267,28 +260,30 @@ class PersistentEventStream:
 
     def size(self) -> int:
         """Return the number of events waiting to be processed."""
-        row = self._connection.execute(
-            """
-            SELECT COUNT(*) AS event_count
-            FROM events
-            WHERE status = 'pending'
-            """
-        ).fetchone()
-        return int(row["event_count"])
+        with self._connection_lock:
+            row = self._connection.execute(
+                """
+                SELECT COUNT(*) AS event_count
+                FROM events
+                WHERE status = 'pending'
+                """
+            ).fetchone()
+            return int(row["event_count"])
 
     def oldest_event_time(self) -> float | None:
         """Return the oldest pending event's arrival time."""
-        row = self._connection.execute(
-            """
-            SELECT created_at
-            FROM events
-            WHERE status = 'pending'
-            ORDER BY sequence_number
-            LIMIT 1
-            """
-        ).fetchone()
+        with self._connection_lock:
+            row = self._connection.execute(
+                """
+                SELECT created_at
+                FROM events
+                WHERE status = 'pending'
+                ORDER BY sequence_number
+                LIMIT 1
+                """
+            ).fetchone()
 
-        return None if row is None else float(row["created_at"])
+            return None if row is None else float(row["created_at"])
 
     def consume_batch(self, max_events: int) -> list[Any]:
         """Claim pending events in publication order."""
@@ -593,8 +588,9 @@ class PersistentEventStream:
 
     def close(self) -> None:
         """Close the SQLite connection only when this stream owns it."""
-        if self._owns_connection:
-            self._connection.close()
+        with self._connection_lock:
+            if self._owns_connection:
+                self._connection.close()
 
     def __enter__(self) -> PersistentEventStream:
         return self

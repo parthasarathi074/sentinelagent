@@ -1,0 +1,203 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from sentinelagent.approval_security import ApprovalSecurityEngine, create_signed_approval
+from sentinelagent.interaction_store import InteractionStore
+from sentinelagent.models import AgentRecord, EdgeDecision
+from sentinelagent.persistent_audit import PersistentAuditTrail
+from sentinelagent.registry import AgentRegistry
+import sys
+from pathlib import Path
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+from run_audited_runtime import AuditedLocalSentinelRuntime
+
+
+@pytest.fixture
+def approved_runtime(tmp_path):
+    registry = AgentRegistry(database_path=tmp_path / "registry.sqlite3")
+    audit = PersistentAuditTrail(tmp_path / "audit.sqlite3")
+    store = InteractionStore(
+        tmp_path / "interactions.sqlite3",
+        encryption_key=bytes(range(32)),
+        key_id="approved-operation-test-key",
+    )
+    registry.register(AgentRecord(
+        logical_agent_id="agent-A",
+        runtime_agent_id="runtime-A-001",
+        role="ingest",
+        version="1.0",
+        permissions={"approval:issue", "message:send"},
+        allowed_targets={"agent-B"},
+    ))
+    registry.register(AgentRecord(
+        logical_agent_id="agent-B",
+        runtime_agent_id="runtime-B-001",
+        role="validator",
+        version="1.0",
+        permissions={"validation:execute"},
+        allowed_targets={"agent-A"},
+    ))
+    registry.activate("runtime-A-001")
+    registry.activate("runtime-B-001")
+
+    now = datetime.now(timezone.utc)
+    private_key = Ed25519PrivateKey.generate()
+    public_key = private_key.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+    engine = ApprovalSecurityEngine(
+        registry,
+        {"runtime-A-001": public_key},
+        {"runtime-A-001": {"runtime-B-001": {"validate_message"}}},
+        tmp_path / "approval-replay.sqlite3",
+        clock=lambda: now,
+    )
+    runtime = AuditedLocalSentinelRuntime(
+        registry,
+        audit,
+        interaction_store=store,
+        approval_security_engine=engine,
+    )
+
+    def signed(operation, approval_id="approval-workflow-001", **overrides):
+        values = {
+            "approval_id": approval_id,
+            "issuer_runtime_id": "runtime-A-001",
+            "subject_runtime_id": "runtime-B-001",
+            "request_id": "approved-request-001",
+            "trace_id": "approved-trace-001",
+            "operation": operation,
+            "issued_at": (now - timedelta(seconds=5)).isoformat(),
+            "expires_at": (now + timedelta(minutes=1)).isoformat(),
+        }
+        values.update(overrides)
+        return create_signed_approval(private_key, **values)
+
+    yield runtime, engine, store, audit, signed
+
+    engine.close()
+    store.close()
+    audit.close()
+    registry.close()
+
+
+OPERATION = {
+    "operation_type": "validate_message",
+    "message": "review this approved message",
+}
+
+
+def test_signed_approval_is_verified_before_gateway_execution(approved_runtime):
+    runtime, engine, store, audit, signed = approved_runtime
+    approval = signed(OPERATION)
+
+    result = runtime.run_approved_operation(
+        approval,
+        OPERATION,
+        requested_permission="message:send",
+        request_id="approved-request-001",
+        trace_id="approved-trace-001",
+    )
+
+    assert result.approval_decision.allowed is True
+    assert result.approval_decision.reason == "APPROVED"
+    assert result.accepted is True
+    assert result.interaction_result.request_result.decision == EdgeDecision.ALLOW
+    assert result.interaction_result.response_result.decision == EdgeDecision.ALLOW
+    assert result.interaction_result.response_payload["validation_status"] == "VALID"
+    assert len(store.list_interactions(limit=10)) == 1
+
+    records = audit.list_recent()
+    approval_records = [row for row in records if row["event_type"] == "APPROVAL_VERIFICATION"]
+    assert len(approval_records) == 1
+    assert approval_records[0]["decision"] == "ALLOW"
+    assert approval_records[0]["operation_hash"] == result.approval_decision.operation_hash
+    assert "review this approved message" not in str(records)
+    assert "signature" not in str(records).lower()
+    assert runtime.pipeline.event_stream.size() == 3
+    assert audit.verify_integrity()
+
+
+def test_operation_tampering_is_rejected_before_agent_execution(approved_runtime):
+    runtime, engine, store, audit, signed = approved_runtime
+    approval = signed(OPERATION)
+    changed_operation = {**OPERATION, "message": "tampered message"}
+
+    result = runtime.run_approved_operation(
+        approval,
+        changed_operation,
+        requested_permission="message:send",
+        request_id="approved-request-001",
+        trace_id="approved-trace-001",
+    )
+
+    assert result.approval_decision.allowed is False
+    assert result.approval_decision.reason == "OPERATION_MISMATCH"
+    assert result.interaction_result is None
+    assert store.list_interactions(limit=10) == []
+    assert runtime.pipeline.event_stream.size() == 1
+    approval_record = audit.list_recent()[0]
+    assert approval_record["event_type"] == "APPROVAL_VERIFICATION"
+    assert approval_record["decision"] == "DENY"
+    assert approval_record["reason"] == "OPERATION_MISMATCH"
+
+
+def test_replayed_approval_does_not_reach_gateway_twice(approved_runtime):
+    runtime, engine, store, audit, signed = approved_runtime
+    approval = signed(OPERATION)
+
+    first = runtime.run_approved_operation(
+        approval,
+        OPERATION,
+        requested_permission="message:send",
+        request_id="approved-request-001",
+        trace_id="approved-trace-001",
+    )
+    second = runtime.run_approved_operation(
+        approval,
+        OPERATION,
+        requested_permission="message:send",
+        request_id="approved-request-001",
+        trace_id="approved-trace-001",
+    )
+
+    assert first.accepted is True
+    assert second.approval_decision.allowed is False
+    assert second.approval_decision.reason == "REPLAYED"
+    assert second.interaction_result is None
+    assert len(store.list_interactions(limit=10)) == 1
+    assert runtime.pipeline.event_stream.size() == 4
+    assert audit.verify_integrity()
+
+
+def test_valid_approval_does_not_bypass_gateway_permission_checks(approved_runtime):
+    runtime, engine, store, audit, signed = approved_runtime
+    approval = signed(OPERATION)
+
+    result = runtime.run_approved_operation(
+        approval,
+        OPERATION,
+        requested_permission="admin:execute",
+        request_id="approved-request-001",
+        trace_id="approved-trace-001",
+    )
+
+    assert result.approval_decision.allowed is True
+    assert result.accepted is False
+    assert result.interaction_result.request_result.decision == EdgeDecision.DENY
+    assert result.interaction_result.response_result is None
+    # The attempted, denied request is retained, but the target is not run.
+    assert len(store.list_interactions(limit=10)) == 1
+    records = audit.list_recent()
+    approval_record = next(row for row in records if row["event_type"] == "APPROVAL_VERIFICATION")
+    edge_record = next(row for row in records if row["event_type"] == "EDGE_AUTHORIZATION")
+    assert approval_record["decision"] == "ALLOW"
+    assert edge_record["decision"] == "DENY"
+    assert audit.verify_integrity()

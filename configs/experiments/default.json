@@ -1,0 +1,23 @@
+{
+  "experiment": {
+    "name": "sentinelagent_security_experiments",
+    "version": "1.0",
+    "random_seed": 42,
+    "agent_count": 5,
+    "repetitions": 5
+  },
+  "scenarios": [
+    "normal_operation",
+    "unauthorized_access",
+    "coordinated_false_approval"
+  ],
+  "execution": {
+    "batch_size": 10,
+    "max_wait_seconds": 1.0
+  },
+  "outputs": {
+    "directory": "experiment_results",
+    "formats": ["csv", "json"],
+    "charts": true
+  }
+}
