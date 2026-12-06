@@ -4,6 +4,7 @@ import json
 import os
 import socket
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -216,7 +217,17 @@ def test_simulated_consumer_broker_disconnect_recovery_and_failure():
         dead.poll(0.1)
 
 
-def test_simulated_consumer_duplicate_conflict_commit_failure_and_restart_replay(tmp_path: Path):
+def test_simulated_consumer_duplicate_conflict_commit_failure_and_restart_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    def topic_partition(topic, partition, offset):
+        return SimpleNamespace(topic=topic, partition=partition, offset=offset)
+
+    monkeypatch.setattr(
+        "sentinelagent.kafka_adapter._load_kafka",
+        lambda: (None, None, None, None, topic_partition, None),
+    )
+
     evt1 = _valid_event("evt-dup-1", "edge-A-B")
     evt1_conflict = _valid_event("evt-dup-1", "edge-A-B", event_type="TAMPERED_TYPE")
 
