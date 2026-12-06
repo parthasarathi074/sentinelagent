@@ -5,6 +5,8 @@ This directory contains architecture, implementation, security, detection, testi
 ## Overview & Status
 
 - [Main README](../README.md) – Project overview, capabilities, quickstart, and development commands.
+- [Project Completion Report](PROJECT_COMPLETION_REPORT.md) – Complete architectural, integration, live Docker verification, and benchmark evidence report.
+- [Dashboard User Guide](DASHBOARD.md) – 14-section Security Operations Dashboard, RBAC authentication, and API reference.
 - [Implementation Status](IMPLEMENTATION_STATUS.md) – Stage-by-stage completion status, verified checks, and requirements-to-code mapping.
 - [Architecture](ARCHITECTURE.md) – Target and implemented system architecture, data flow, and backend modes.
 - [Known Limitations](KNOWN_LIMITATIONS.md) – Honest scope boundaries, unverified live-container items, and synthetic benchmark caveats.

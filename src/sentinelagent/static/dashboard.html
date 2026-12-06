@@ -1,0 +1,1407 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>SentinelAgent · Multi-Agent Security Operations Center</title>
+  <style>
+    :root {
+      --bg-base: #070b14;
+      --bg-surface: #0e1526;
+      --bg-card: #121c33;
+      --bg-elevated: #17233f;
+      --border: #233354;
+      --border-strong: #324974;
+      --text: #e6edf7;
+      --text-muted: #93a7c6;
+      --text-dim: #677b9b;
+      --accent: #38bdf8;
+      --accent-soft: rgba(56, 189, 248, 0.14);
+      --ok: #22c55e;
+      --ok-soft: rgba(34, 197, 94, 0.14);
+      --warn: #f59e0b;
+      --warn-soft: rgba(245, 158, 11, 0.16);
+      --danger: #ef4444;
+      --danger-soft: rgba(239, 68, 68, 0.16);
+      --purple: #a855f7;
+      --purple-soft: rgba(168, 85, 247, 0.16);
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      font-size: 14px;
+      background: var(--bg-base);
+      color: var(--text);
+      display: flex;
+      min-height: 100vh;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    .sidebar {
+      width: 256px;
+      flex-shrink: 0;
+      background: var(--bg-surface);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      overflow-y: auto;
+    }
+    .brand {
+      padding: 18px 18px 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    .brand-title {
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .brand-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--accent);
+      box-shadow: 0 0 10px var(--accent);
+    }
+    .brand-sub {
+      color: var(--text-muted);
+      font-size: 11px;
+      margin-top: 4px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+    }
+    .nav-group { padding: 10px 10px 4px; }
+    .nav-label {
+      color: var(--text-dim);
+      font-size: 10px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      padding: 6px 8px;
+    }
+    .nav-btn {
+      width: 100%;
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--text-muted);
+      text-align: left;
+      padding: 7px 10px;
+      border-radius: 7px;
+      cursor: pointer;
+      font: 13px var(--sans);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 2px;
+      transition: background 0.15s, color 0.15s, border-color 0.15s;
+    }
+    .nav-btn:hover { background: var(--bg-card); color: var(--text); }
+    .nav-btn.active {
+      background: var(--accent-soft);
+      color: var(--accent);
+      border-color: rgba(56, 189, 248, 0.35);
+      font-weight: 600;
+    }
+    .nav-count {
+      font-size: 11px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--bg-elevated);
+      color: var(--text-muted);
+      font-family: var(--mono);
+    }
+    .workspace {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+    }
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: rgba(14, 21, 38, 0.94);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--border);
+      padding: 10px 22px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .topbar-left, .topbar-right {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+    .main {
+      padding: 20px 24px 48px;
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
+      max-width: 1560px;
+    }
+    .section {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px 20px;
+      scroll-margin-top: 66px;
+    }
+    .sec-head {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 14px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    .sec-title {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 650;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .sec-tag {
+      font-size: 11px;
+      font-family: var(--mono);
+      color: var(--accent);
+      background: var(--accent-soft);
+      padding: 2px 7px;
+      border-radius: 6px;
+    }
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+      gap: 12px;
+    }
+    .kpi-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 13px 14px;
+    }
+    .kpi-label {
+      color: var(--text-muted);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+    .kpi-val {
+      font-size: 24px;
+      font-weight: 700;
+      margin-top: 5px;
+      font-family: var(--mono);
+    }
+    .kpi-sub {
+      color: var(--text-dim);
+      font-size: 11px;
+      margin-top: 4px;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+      gap: 16px;
+    }
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(270px, 1fr));
+      gap: 14px;
+    }
+    .subcard {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+    }
+    .subcard h3 {
+      margin: 0 0 10px;
+      font-size: 13px;
+      color: var(--text-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      font-family: var(--mono);
+      border: 1px solid transparent;
+      white-space: nowrap;
+    }
+    .pill-ok { background: var(--ok-soft); color: var(--ok); border-color: rgba(34, 197, 94, 0.3); }
+    .pill-warn { background: var(--warn-soft); color: var(--warn); border-color: rgba(245, 158, 11, 0.3); }
+    .pill-danger { background: var(--danger-soft); color: var(--danger); border-color: rgba(239, 68, 68, 0.35); }
+    .pill-info { background: var(--accent-soft); color: var(--accent); border-color: rgba(56, 189, 248, 0.3); }
+    .pill-purple { background: var(--purple-soft); color: var(--purple); border-color: rgba(168, 85, 247, 0.35); }
+    .pill-neutral { background: var(--bg-elevated); color: var(--text-muted); border-color: var(--border); }
+    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    input, select, textarea {
+      background: var(--bg-base);
+      color: var(--text);
+      border: 1px solid var(--border-strong);
+      border-radius: 7px;
+      padding: 6px 10px;
+      font: 13px var(--sans);
+    }
+    input[type="password"] { font-family: var(--mono); }
+    button {
+      background: var(--bg-elevated);
+      color: var(--text);
+      border: 1px solid var(--border-strong);
+      border-radius: 7px;
+      padding: 6px 11px;
+      font: 12px var(--sans);
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover { border-color: var(--accent); color: var(--accent); }
+    button.primary { background: #1d4ed8; border-color: #3b82f6; color: #fff; }
+    button.primary:hover { background: #2563eb; color: #fff; }
+    button.danger { background: #7f1d1d; border-color: #ef4444; color: #fee2e2; }
+    button.danger:hover { background: #991b1b; color: #fff; }
+    .table-wrap { overflow-x: auto; max-height: 360px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { padding: 8px 10px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th {
+      background: var(--bg-elevated);
+      color: var(--text-muted);
+      font-weight: 600;
+      text-transform: uppercase;
+      font-size: 11px;
+      letter-spacing: 0.04em;
+      position: sticky;
+      top: 0;
+      z-index: 2;
+    }
+    tr:hover td { background: rgba(56, 189, 248, 0.05); }
+    tr.clickable { cursor: pointer; }
+    .mono { font-family: var(--mono); }
+    .muted { color: var(--text-muted); }
+    .small { font-size: 11px; }
+    .banner {
+      padding: 10px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--warn);
+      background: var(--warn-soft);
+      color: #fde68a;
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .banner.show { display: flex; }
+    .drawer {
+      position: fixed;
+      top: 0;
+      right: 0;
+      width: min(520px, 95vw);
+      height: 100vh;
+      background: var(--bg-surface);
+      border-left: 1px solid var(--border-strong);
+      z-index: 50;
+      padding: 20px;
+      overflow-y: auto;
+      transform: translateX(100%);
+      transition: transform 0.18s ease-out;
+      box-shadow: -8px 0 32px rgba(0, 0, 0, 0.55);
+    }
+    .drawer.open { transform: translateX(0); }
+    pre.json-box {
+      background: var(--bg-base);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      font: 12px/1.45 var(--mono);
+      color: #cbd5e1;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(3, 7, 18, 0.78);
+      z-index: 60;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      width: min(460px, 100%);
+      background: var(--bg-surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 12px;
+      padding: 20px;
+    }
+    .svg-box {
+      width: 100%;
+      background: var(--bg-base);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+    }
+    .empty { padding: 18px; text-align: center; color: var(--text-dim); font-size: 12px; }
+    .bar-track { height: 10px; border-radius: 999px; background: var(--bg-base); overflow: hidden; display: flex; border: 1px solid var(--border); }
+    @media (max-width: 960px) {
+      body { flex-direction: column; }
+      .sidebar { width: 100%; height: auto; position: static; flex-direction: row; flex-wrap: wrap; }
+      .nav-group { display: flex; flex-wrap: wrap; gap: 4px; }
+      .nav-btn { width: auto; }
+    }
+  </style>
+</head>
+<body>
+  <aside class="sidebar" aria-label="Dashboard sections">
+    <div class="brand">
+      <div class="brand-title"><span class="brand-dot"></span>SentinelAgent SOC</div>
+      <div class="brand-sub">Multi-Agent Runtime Security</div>
+    </div>
+    <div class="nav-group">
+      <div class="nav-label">Operations</div>
+      <button class="nav-btn active" data-target="sec-overview"><span>A. Overview</span><span class="nav-count" id="nav-posture">--</span></button>
+      <button class="nav-btn" data-target="sec-agents"><span>B. Agent Registry</span><span class="nav-count" id="nav-agents">0</span></button>
+      <button class="nav-btn" data-target="sec-risk-5d"><span>C. 5D Detection</span><span class="nav-count" id="nav-5d">0</span></button>
+      <button class="nav-btn" data-target="sec-graph"><span>D. Interaction Graph</span><span class="nav-count" id="nav-graph">--</span></button>
+    </div>
+    <div class="nav-group">
+      <div class="nav-label">Stream &amp; Runtime</div>
+      <button class="nav-btn" data-target="sec-edge"><span>E. Edge Gateway</span><span class="nav-count" id="nav-edge">0</span></button>
+      <button class="nav-btn" data-target="sec-orchestration"><span>F. LangGraph Flows</span><span class="nav-count" id="nav-orch">0</span></button>
+      <button class="nav-btn" data-target="sec-kafka"><span>G. Kafka &amp; DLQ</span><span class="nav-count" id="nav-dlq">0</span></button>
+      <button class="nav-btn" data-target="sec-workers"><span>H. Workers &amp; Batches</span><span class="nav-count" id="nav-workers">0</span></button>
+    </div>
+    <div class="nav-group">
+      <div class="nav-label">Governance &amp; Audit</div>
+      <button class="nav-btn" data-target="sec-opa"><span>I. OPA Policy</span><span class="nav-count" id="nav-opa">0</span></button>
+      <button class="nav-btn" data-target="sec-recovery"><span>J. Quarantine &amp; Recovery</span><span class="nav-count" id="nav-quar">0</span></button>
+      <button class="nav-btn" data-target="sec-alerts"><span>K. Alerts &amp; Incidents</span><span class="nav-count" id="nav-alerts">0</span></button>
+      <button class="nav-btn" data-target="sec-audit"><span>L. Audit Trail</span><span class="nav-count" id="nav-audit">0</span></button>
+    </div>
+    <div class="nav-group">
+      <div class="nav-label">Evaluation &amp; System</div>
+      <button class="nav-btn" data-target="sec-benchmarks"><span>M. Benchmarks</span><span class="nav-count" id="nav-bench">--</span></button>
+      <button class="nav-btn" data-target="sec-system"><span>N. System &amp; Config</span><span class="nav-count" id="nav-auth">--</span></button>
+    </div>
+  </aside>
+
+  <div class="workspace">
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="pill pill-info" id="threat-posture">POSTURE: INITIALIZING</span>
+        <span class="muted small mono" id="refresh-status">Connecting to /api/snapshot…</span>
+      </div>
+      <div class="topbar-right">
+        <label class="small muted">Poll
+          <select id="poll-interval" aria-label="Polling interval">
+            <option value="2000">2s</option>
+            <option value="5000" selected>5s</option>
+            <option value="10000">10s</option>
+            <option value="30000">30s</option>
+          </select>
+        </label>
+        <button type="button" id="toggle-poll">Pause</button>
+        <button type="button" class="primary" id="refresh-now">Refresh Now</button>
+        <button type="button" id="open-token-modal">Auth Tokens</button>
+      </div>
+    </header>
+
+    <main class="main">
+      <div id="auth-banner" class="banner" role="alert">
+        <span id="auth-banner-msg">Authentication required: enter a Bearer API token to stream live telemetry.</span>
+        <button type="button" id="banner-auth-btn">Configure Token</button>
+      </div>
+
+      <!-- A. Executive Overview -->
+      <section id="sec-overview" class="section">
+        <div class="sec-head">
+          <h2 class="sec-title"><span class="sec-tag">A</span>Executive Security Overview</h2>
+          <span class="small muted mono" id="overview-captured">Last snapshot: --</span>
+        </div>
+        <div class="kpi-grid" id="overview-kpis"></div>
+        <div class="grid-2" style="margin-top:14px;">
+          <div class="subcard">
+            <h3>Agent Lifecycle &amp; Risk Distribution</h3>
+            <div id="risk-dist-bar" style="margin:10px 0;"></div>
+            <div id="risk-dist-legend" class="controls small"></div>
+          </div>
+          <div class="subcard">
+            <h3>Infrastructure Readiness</h3>
+            <div id="infra-pills" class="controls"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- B. Agent Registry & Lifecycle -->
+      <section id="sec-agents" class="section">
+        <div class="sec-head">
+          <h2 class="sec-title"><span class="sec-tag">B</span>Agent Registry &amp; Lifecycle</h2>
+          <div class="controls">
+            <input id="agent-search" type="search" placeholder="Search agent / role…" aria-label="Filter agents">
+            <select id="agent-status-filter" aria-label="Filter agent status">
+              <option value="ALL">All Statuses</option>
+              <option value="ACTIVE">ACTIVE</option>
+              <option value="SUSPICIOUS">SUSPICIOUS</option>
+              <option value="QUARANTINED">QUARANTINED</option>
+              <option value="REGISTERED">REGISTERED</option>
+            </select>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Runtime ID</th><th>Logical ID</th><th>Role</th><th>Status</th><th>Allowed Targets</th><th>Permissions</th><th>Lineage</th></tr>
+            </thead>
+            <tbody id="agents-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- C. 5D Detection -->
+      <section id="sec-risk-5d" class="section">
+        <div class="sec-head">
+          <h2 class="sec-title"><span class="sec-tag">C</span>5-Dimensional Anomaly Detection &amp; Risk Scoring</h2>
+          <div class="controls">
+            <label class="small muted">Inspect Agent
+              <select id="radar-agent-select" aria-label="Select agent for 5D radar"></select>
+            </label>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="subcard">
+            <h3>5D Risk Profile Radar</h3>
+            <div class="svg-box" id="radar-svg-wrap"></div>
+          </div>
+          <div class="subcard">
+            <h3>Agent 5D Risk Assessments</h3>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Agent</th><th>Class</th><th>Score</th><th>Triggered Dimensions</th><th>Confidence</th></tr></thead>
+                <tbody id="risk-5d-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- D. Interaction Graph -->
+      <section id="sec-graph" class="section">
+        <div class="sec-head">
+          <h2 class="sec-title"><span class="sec-tag">D</span>Interaction Graph &amp; Collusion Topology</h2>
+          <span class="pill pill-neutral" id="graph-backend-pill">Backend: --</span>
+        </div>
+        <div class="grid-2">
+          <div class="subcard">
+            <h3>Live Agent Communication Graph</h3>
+            <div class="svg-box" id="graph-svg-wrap"></div>
+          </div>
+          <div class="subcard">
+            <h3>Collusion &amp; Shared-Target Evidence</h3>
+            <div id="collusion-summary"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- E. Edge Gateway -->
+      <section id="sec-edge" class="section">
+        <div class="sec-head">
+          <h2 class="sec-title"><span class="sec-tag">E</span>Sentinel Edge Gateway &amp; Inter-Agent Interactions</h2>
+          <span class="small muted">Metadata-only inspection (encrypted payloads stay sealed)</span>
+        </div>
+        <div class="grid-2">
+          <div class="subcard">
+            <h3>Recent Edge &amp; Approval Events</h3>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Time</th><th>Type</th><th>Edge ID</th><th>Source &rarr; Target</th><th>Decision</th></tr></thead>
+                <tbody id="edge-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="subcard">
+            <h3>Submit Authorized Edge Request (Reader Role)</h3>
+            <form id="edge-submit-form" style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+              <input id="edge-id-in" value="edge-agent-A-agent-B" placeholder="edge_id" required>
+              <input id="edge-src-in" value="runtime-A-001" placeholder="source_runtime_id" required>
+              <input id="edge-dst-in" value="runtime-B-001" placeholder="target_runtime_id" required>
+              <input id="edge-act-in" value="SEND_MESSAGE" placeholder="action" required>
+              <input id="edge-perm-in" value="message:send" placeholder="requested_permission" required>
+              <input id="edge-res-in" value="dashboard-probe-1" placeholder="resource_id">
+              <button type="submit" class="primary" style="grid-column:1 / -1;">Submit POST /api/edge-requests</button>
+            </form>
+            <div id="edge-submit-result" class="small mono muted" style="margin-top:8px;"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- F. LangGraph Workflows -->
+      <section id="sec-orchestration" class="section">
+        <div class="sec-head">
+          <h2 class="sec-title"><span class="sec-tag">F</span>LangGraph Agent Orchestrator Workflows</h2>
+          <span class="pill pill-info" id="orch-backend-pill">Backend: --</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Timestamp</th><th>Event Type</th><th>Workflow / Trace ID</th><th>Edge ID</th><th>Source &rarr; Target</th></tr></thead>
+            <tbody id="orch-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- G. Kafka & DLQ -->
+      <section id="sec-kafka" class="section">
+        <div class="sec-head">
+          <h2 class="sec-title"><span class="sec-tag">G</span>Kafka Event Stream &amp; Dead-Letter Quarantine</h2>
+          <span class="pill pill-neutral" id="kafka-pill">Kafka: --</span>
+        </div>
+        <div class="kpi-grid" id="kafka-kpis" style="margin-bottom:14px;"></div>
+        <div class="subcard">
+          <h3>Quarantined Poison / Conflicting Messages (DLQ)</h3>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Partition:Offset</th><th>Category</th><th>Edge ID</th><th>Event ID</th><th>Reason</th><th>Quarantined At</th></tr></thead>
+              <tbody id="dlq-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- H. Distributed Workers -->
+      <section id="sec-workers" class="section">
+        <div class="sec-head">
+          <h2 class="sec-title"><span class="sec-tag">H</span>Distributed Workers &amp; Micro-Batch Pipeline</h2>
+          <span class="small mono muted" id="coord-meta-pill">Coordinator: --</span>
+        </div>
+        <div class="grid-2">
+          <div class="subcard">
+            <h3>Registered Sentinel Workers</h3>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Worker ID</th><th>Status</th><th>Last Heartbeat</th><th>Concurrency</th></tr></thead>
+                <tbody id="workers-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="subcard">
+            <h3>Batch Processing Duration (ms)</h3>
+            <div class="svg-box" id="batch-chart-wrap"></div>
+          </div>
+        </div>
+        <div class="subcard" style="margin-top:14px;">
+          <h3>Recent Coordinated Micro-Batches</h3>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Batch ID</th><th>Worker</th><th>Edge ID</th><th>Events</th><th>Duration (ms)</th><th>Processed At</th></tr></thead>
+              <tbody id="batches-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- I. OPA Policy Engine -->
+      <section id="sec-opa" class="section">
+        <div class="sec-head">
+          <h2 class="sec-title"><span class="sec-tag">I</span>OPA Policy Engine &amp; Enforcement Decisions</h2>
+          <span class="pill pill-neutral" id="opa-pill">OPA: --</span>
+        </div>
+        <div class="kpi-grid" id="opa-kpis" style="margin-bottom:14px;"></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Runtime ID</th><th>Action</th><th>Risk Level</th><th>Risk Score</th><th>Reasons</th></tr></thead>
+            <tbody id="opa-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- J. Quarantine & Recovery -->
+      <section id="sec-recovery" class="section">
+        <div class="sec-head">
+          <h2 class="sec-title"><span class="sec-tag">J</span>Quarantine, Replacement Lineage &amp; Recovery</h2>
+          <button type="button" class="danger" id="resume-recovery-btn">Admin: Resume Pending Recoveries</button>
+        </div>
+        <div class="grid-3">
+          <div class="subcard">
+            <h3>Quarantined Runtimes</h3>
+            <div id="quar-list"></div>
+          </div>
+          <div class="subcard">
+            <h3>Replacement Lineage</h3>
+            <div id="repl-list"></div>
+          </div>
+          <div class="subcard">
+            <h3>Recovery Records</h3>
+            <div id="rec-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- K. Alerts -->
+      <section id="sec-alerts" class="section">
+        <div class="sec-head">
+          <h2 class="sec-title"><span class="sec-tag">K</span>Alerts &amp; Incident Feed</h2>
+          <div class="controls">
+            <select id="alert-sev-filter" aria-label="Filter alert severity">
+              <option value="ALL">All Severities</option>
+              <option value="CRITICAL">CRITICAL</option>
+              <option value="HIGH">HIGH</option>
+              <option value="MEDIUM">MEDIUM</option>
+            </select>
+            <input id="alert-search" type="search" placeholder="Filter alerts…" aria-label="Search alerts">
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Severity</th><th>Category</th><th>Runtime</th><th>Summary</th><th>Timestamp</th></tr></thead>
+            <tbody id="alerts-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- L. Audit Trail -->
+      <section id="sec-audit" class="section">
+        <div class="sec-head">
+          <h2 class="sec-title"><span class="sec-tag">L</span>Tamper-Evident Audit Trail</h2>
+          <div class="controls">
+            <input id="audit-search" type="search" placeholder="Search event type / trace / agent…" aria-label="Search audit log">
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Seq</th><th>Event Type</th><th>Timestamp</th><th>Subject / Source</th><th>Edge / Trace</th></tr></thead>
+            <tbody id="audit-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- M. Benchmarks -->
+      <section id="sec-benchmarks" class="section">
+        <div class="sec-head">
+          <h2 class="sec-title"><span class="sec-tag">M</span>Security Benchmarks &amp; Detection Evaluation</h2>
+          <button type="button" class="primary" id="run-bench-btn">Admin: Run 6-Scenario Benchmark</button>
+        </div>
+        <div class="grid-2" style="margin-bottom:14px;">
+          <div class="subcard">
+            <h3>Scenario Detection Precision / Recall / FPR</h3>
+            <div class="svg-box" id="bench-chart-wrap"></div>
+          </div>
+          <div class="subcard">
+            <h3>Aggregate Benchmark Summary</h3>
+            <div id="bench-summary-box" class="small"></div>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Scenario</th><th>Seed</th><th>Edge Match</th><th>Precision</th><th>Recall</th><th>F1</th><th>FPR</th><th>Events/s</th><th>p50 (ms)</th></tr></thead>
+            <tbody id="bench-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- N. System Health -->
+      <section id="sec-system" class="section">
+        <div class="sec-head">
+          <h2 class="sec-title"><span class="sec-tag">N</span>System Health, Encryption &amp; Configuration</h2>
+          <span class="small muted">Non-secret diagnostic posture</span>
+        </div>
+        <div class="grid-2">
+          <div class="subcard">
+            <h3>Security &amp; Runtime Flags</h3>
+            <div id="sys-flags"></div>
+          </div>
+          <div class="subcard">
+            <h3>Detection &amp; Risk Thresholds</h3>
+            <pre class="json-box" id="det-config-box">{}</pre>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Detail Drawer -->
+  <aside id="detail-drawer" class="drawer" aria-hidden="true">
+    <div class="sec-head">
+      <h3 id="drawer-title" style="margin:0;">Inspection Details</h3>
+      <button type="button" id="drawer-close">Close</button>
+    </div>
+    <pre class="json-box" id="drawer-body"></pre>
+  </aside>
+
+  <!-- Auth Token Modal -->
+  <div id="token-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="token-modal-title">
+    <div class="modal">
+      <div class="sec-head">
+        <h3 id="token-modal-title" style="margin:0;">Session Bearer Authentication</h3>
+        <button type="button" id="close-token-modal">Close</button>
+      </div>
+      <p class="small muted">Tokens are held strictly in browser <code>sessionStorage</code> for this tab only and never written into logs or snapshot URLs.</p>
+      <div style="display:flex;flex-direction:column;gap:10px;margin:12px 0;">
+        <label class="small">Reader / API Token (<code>SENTINEL_API_TOKEN</code>)
+          <input id="reader-token-in" type="password" style="width:100%;margin-top:4px;" placeholder="Enter reader Bearer token">
+        </label>
+        <label class="small">Admin Token (<code>SENTINEL_ADMIN_TOKEN</code>, optional)
+          <input id="admin-token-in" type="password" style="width:100%;margin-top:4px;" placeholder="Required only for recovery / benchmark triggers">
+        </label>
+      </div>
+      <div class="controls" style="justify-content:flex-end;">
+        <button type="button" id="clear-tokens-btn">Sign Out / Clear</button>
+        <button type="button" class="primary" id="save-tokens-btn">Apply Tokens</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const READER_KEY = 'sentinelagent_bearer_token';
+    const ADMIN_KEY = 'sentinelagent_admin_token';
+    let lastSnapshot = null;
+    let lastBenchmarks = null;
+    let pollTimer = null;
+    let pollPaused = false;
+
+    const $ = (id) => document.getElementById(id);
+    const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    const fmtNum = (v, d = 2) => (typeof v === 'number' && Number.isFinite(v)) ? v.toFixed(d) : '--';
+    const fmtTs = (v) => {
+      if (!v) return '--';
+      if (typeof v === 'number') return new Date(v * 1000).toLocaleTimeString();
+      const s = String(v);
+      return s.length > 19 ? s.slice(11, 19) + ' UTC' : s;
+    };
+
+    function getReaderToken() { return sessionStorage.getItem(READER_KEY) || ''; }
+    function getAdminToken() { return sessionStorage.getItem(ADMIN_KEY) || ''; }
+    function authHeaders(role = 'reader') {
+      const tok = role === 'admin' ? (getAdminToken() || getReaderToken()) : (getReaderToken() || getAdminToken());
+      return tok ? { 'Authorization': 'Bearer ' + tok } : {};
+    }
+
+    function openDrawer(title, obj) {
+      $('drawer-title').textContent = title;
+      $('drawer-body').textContent = JSON.stringify(obj, null, 2);
+      $('detail-drawer').classList.add('open');
+      $('detail-drawer').setAttribute('aria-hidden', 'false');
+    }
+    $('drawer-close').onclick = () => {
+      $('detail-drawer').classList.remove('open');
+      $('detail-drawer').setAttribute('aria-hidden', 'true');
+    };
+
+    // Sidebar navigation + active highlighting
+    document.querySelectorAll('.nav-btn[data-target]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.nav-btn').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        const el = $(btn.dataset.target);
+        if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
+    });
+
+    // Token Modal
+    function openTokenModal() {
+      $('reader-token-in').value = getReaderToken();
+      $('admin-token-in').value = getAdminToken();
+      $('token-modal').classList.add('open');
+    }
+    $('open-token-modal').onclick = openTokenModal;
+    $('banner-auth-btn').onclick = openTokenModal;
+    $('close-token-modal').onclick = () => $('token-modal').classList.remove('open');
+    $('save-tokens-btn').onclick = () => {
+      const r = $('reader-token-in').value.trim();
+      const a = $('admin-token-in').value.trim();
+      if (r) sessionStorage.setItem(READER_KEY, r); else sessionStorage.removeItem(READER_KEY);
+      if (a) sessionStorage.setItem(ADMIN_KEY, a); else sessionStorage.removeItem(ADMIN_KEY);
+      $('token-modal').classList.remove('open');
+      refreshAll();
+    };
+    $('clear-tokens-btn').onclick = () => {
+      sessionStorage.removeItem(READER_KEY);
+      sessionStorage.removeItem(ADMIN_KEY);
+      $('reader-token-in').value = '';
+      $('admin-token-in').value = '';
+      $('token-modal').classList.remove('open');
+      refreshAll();
+    };
+
+    function statusPill(status) {
+      const s = String(status || 'UNKNOWN').toUpperCase();
+      if (['ACTIVE', 'NORMAL', 'ALLOW', 'MONITOR', 'OK', 'RECOVERED', 'HEALTHY'].includes(s)) return `<span class="pill pill-ok">${esc(s)}</span>`;
+      if (['SUSPICIOUS', 'MEDIUM', 'MARK_SUSPICIOUS', 'THROTTLE', 'RESTRICT', 'HIGH'].includes(s)) return `<span class="pill pill-warn">${esc(s)}</span>`;
+      if (['QUARANTINED', 'COLLUSIVE', 'QUARANTINE', 'DENY', 'CRITICAL', 'FAILED', 'UNHEALTHY'].includes(s)) return `<span class="pill pill-danger">${esc(s)}</span>`;
+      return `<span class="pill pill-neutral">${esc(s)}</span>`;
+    }
+
+    function renderOverview(d) {
+      const agents = d.agent_status || [];
+      const activeCnt = (d.active_agents || []).length;
+      const quarCnt = (d.quarantined_agents || []).length;
+      const suspCnt = agents.filter((a) => a.status === 'SUSPICIOUS').length;
+      const metrics = d.metrics || {};
+      const q = d.event_queue || {};
+      const opa = d.opa_status || {};
+      const kafka = d.kafka_status || {};
+      const alerts = d.alerts || [];
+      const risk5d = (d.risk_state && d.risk_state.risk_assessments) || {};
+      const riskVals = Object.values(risk5d);
+      const collusiveCnt = riskVals.filter((r) => r.classification === 'COLLUSIVE').length;
+
+      let posture = 'NORMAL', postureCls = 'pill-ok';
+      if (quarCnt > 0 || collusiveCnt > 0 || (opa.failures_audited || 0) > 0) {
+        posture = 'CRITICAL'; postureCls = 'pill-danger';
+      } else if (suspCnt > 0 || alerts.length > 0) {
+        posture = 'ELEVATED'; postureCls = 'pill-warn';
+      }
+      $('threat-posture').className = 'pill ' + postureCls;
+      $('threat-posture').textContent = 'POSTURE: ' + posture;
+      $('nav-posture').textContent = posture;
+      $('overview-captured').textContent = 'Captured: ' + (d.captured_at || '--');
+
+      const kpis = [
+        ['Registered Agents', agents.length, `${activeCnt} active · ${suspCnt} suspicious`],
+        ['Events Processed', metrics.processed ?? 0, `Batches: ${d.batches_processed ?? 0}`],
+        ['Pending Queue', q.pending_events ?? 0, `Local: ${q.local_pending_events ?? q.pending_events ?? 0} · Worker: ${q.worker_pending_events ?? 0}`],
+        ['Quarantined Runtimes', quarCnt, `Replacements: ${(d.replacement_events || []).length}`],
+        ['Alerts Active', alerts.length, `Collusive 5D: ${collusiveCnt}`],
+        ['OPA Evaluations', opa.evaluations_audited ?? 0, `Fail-closed failures: ${opa.failures_audited ?? 0}`],
+        ['Kafka Consumed', kafka.consumed ?? 0, `Quarantined DLQ: ${(kafka.quarantined_messages || []).length}`],
+        ['Last Batch Latency', metrics.last_batch_duration_seconds != null ? fmtNum(metrics.last_batch_duration_seconds * 1000, 1) + ' ms' : '--', `Retries: ${metrics.retried ?? 0} · Failed: ${metrics.failed ?? 0}`],
+      ];
+      $('overview-kpis').innerHTML = kpis.map(([lbl, val, sub]) =>
+        `<div class="kpi-card"><div class="kpi-label">${esc(lbl)}</div><div class="kpi-val">${esc(val)}</div><div class="kpi-sub">${esc(sub)}</div></div>`
+      ).join('');
+
+      const normCnt = Math.max(0, riskVals.length - collusiveCnt - riskVals.filter((r) => r.classification === 'SUSPICIOUS').length);
+      const susp5dCnt = riskVals.filter((r) => r.classification === 'SUSPICIOUS').length;
+      const totR = Math.max(1, normCnt + susp5dCnt + collusiveCnt);
+      $('risk-dist-bar').innerHTML = `<div class="bar-track">
+        <div style="width:${(normCnt / totR) * 100}%;background:var(--ok);" title="NORMAL ${normCnt}"></div>
+        <div style="width:${(susp5dCnt / totR) * 100}%;background:var(--warn);" title="SUSPICIOUS ${susp5dCnt}"></div>
+        <div style="width:${(collusiveCnt / totR) * 100}%;background:var(--danger);" title="COLLUSIVE ${collusiveCnt}"></div>
+      </div>`;
+      $('risk-dist-legend').innerHTML = `<span>${statusPill('NORMAL')} ${normCnt}</span><span>${statusPill('SUSPICIOUS')} ${susp5dCnt}</span><span>${statusPill('COLLUSIVE')} ${collusiveCnt}</span>`;
+
+      const sys = d.system_health || {};
+      const gstat = d.graph_backend_status || {};
+      const infra = [
+        ['Kafka', !!kafka.configured],
+        ['FalkorDB', !!(gstat.healthy || sys.falkordb_configured)],
+        ['OPA', !!opa.configured],
+        ['Workers', !!(d.worker_health && d.worker_health.configured)],
+        ['Audit DB', !!d.audit_trail_configured],
+        ['AES-256-GCM', !!sys.encryption_enabled],
+        ['Token Auth', !!sys.auth_enabled],
+      ];
+      $('infra-pills').innerHTML = infra.map(([name, ok]) =>
+        `<span class="pill ${ok ? 'pill-ok' : 'pill-neutral'}">${esc(name)}: ${ok ? 'ON' : 'OFF'}</span>`
+      ).join('');
+    }
+
+    function renderAgents(d) {
+      const agents = d.agent_status || [];
+      $('nav-agents').textContent = agents.length;
+      const q = ($('agent-search').value || '').toLowerCase();
+      const st = $('agent-status-filter').value;
+      const rows = agents.filter((a) => {
+        if (st !== 'ALL' && a.status !== st) return false;
+        if (q && !`${a.runtime_agent_id} ${a.logical_agent_id} ${a.role}`.toLowerCase().includes(q)) return false;
+        return true;
+      });
+      $('agents-tbody').innerHTML = rows.length ? rows.map((a, idx) =>
+        `<tr class="clickable" data-agent-idx="${idx}">
+          <td class="mono">${esc(a.runtime_agent_id)}</td>
+          <td class="mono">${esc(a.logical_agent_id)}</td>
+          <td>${esc(a.role)}</td>
+          <td>${statusPill(a.status)}</td>
+          <td class="mono small">${esc((a.allowed_targets || []).join(', ') || '--')}</td>
+          <td class="mono small">${esc((a.permissions || []).join(', ') || '--')}</td>
+          <td class="mono small">${a.replacement_for ? 'replaces ' + esc(a.replacement_for) : a.replaced_by ? 'replaced by ' + esc(a.replaced_by) : '--'}</td>
+        </tr>`
+      ).join('') : '<tr><td colspan="7" class="empty">No matching agents</td></tr>';
+      $('agents-tbody').querySelectorAll('tr[data-agent-idx]').forEach((tr) => {
+        tr.onclick = () => openDrawer('Agent Lifecycle Record', rows[Number(tr.dataset.agentIdx)]);
+      });
+    }
+
+    function render5DRadar(d) {
+      const risk5d = (d.risk_state && d.risk_state.risk_assessments) || {};
+      const entries = Object.entries(risk5d);
+      $('nav-5d').textContent = entries.length;
+      const sel = $('radar-agent-select');
+      const prev = sel.value;
+      sel.innerHTML = entries.length
+        ? entries.map(([id]) => `<option value="${esc(id)}">${esc(id)}</option>`).join('')
+        : '<option value="">No 5D data</option>';
+      if (prev && risk5d[prev]) sel.value = prev;
+
+      const chosenId = sel.value || (entries[0] && entries[0][0]);
+      const chosen = chosenId ? risk5d[chosenId] : null;
+      if (!chosen || !chosen.dimension_scores) {
+        $('radar-svg-wrap').innerHTML = '<div class="empty">Run events through the pipeline to populate 5D risk vectors</div>';
+      } else {
+        const dims = ['behavioral', 'temporal', 'graph', 'policy', 'data_impact'];
+        const labels = ['Behavioral', 'Temporal', 'Graph', 'Policy', 'Data Impact'];
+        const cx = 150, cy = 135, r = 92;
+        const pts = dims.map((k, i) => {
+          const val = Math.min(1, Math.max(0, Number(chosen.dimension_scores[k] || 0)));
+          const ang = -Math.PI / 2 + (i * 2 * Math.PI) / 5;
+          return [cx + r * val * Math.cos(ang), cy + r * val * Math.sin(ang)];
+        });
+        const rings = [0.25, 0.5, 0.75, 1.0].map((scale) => {
+          const rpts = dims.map((_, i) => {
+            const ang = -Math.PI / 2 + (i * 2 * Math.PI) / 5;
+            return `${(cx + r * scale * Math.cos(ang)).toFixed(1)},${(cy + r * scale * Math.sin(ang)).toFixed(1)}`;
+          }).join(' ');
+          return `<polygon points="${rpts}" fill="none" stroke="#233354" stroke-width="1"/>`;
+        }).join('');
+        const axes = dims.map((_, i) => {
+          const ang = -Math.PI / 2 + (i * 2 * Math.PI) / 5;
+          const x2 = cx + r * Math.cos(ang), y2 = cy + r * Math.sin(ang);
+          const lx = cx + (r + 22) * Math.cos(ang), ly = cy + (r + 16) * Math.sin(ang);
+          return `<line x1="${cx}" y1="${cy}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="#233354"/>`
+            + `<text x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" fill="#93a7c6" font-size="11" text-anchor="middle">${labels[i]}</text>`;
+        }).join('');
+        const poly = pts.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
+        $('radar-svg-wrap').innerHTML = `<svg viewBox="0 0 300 270" width="300" height="250" role="img" aria-label="5D Risk Radar">${rings}${axes}<polygon points="${poly}" fill="rgba(56,189,248,0.28)" stroke="#38bdf8" stroke-width="2"/></svg>`;
+      }
+
+      $('risk-5d-tbody').innerHTML = entries.length ? entries.map(([id, a]) =>
+        `<tr class="clickable" data-risk-id="${esc(id)}">
+          <td class="mono">${esc(id)}</td>
+          <td>${statusPill(a.classification)}</td>
+          <td class="mono">${esc(a.risk_score_100 ?? Math.round((a.risk_score || 0) * 100))}</td>
+          <td class="small mono">${esc((a.dimensions_triggered || []).join(', ') || 'none')}</td>
+          <td class="mono">${fmtNum(a.confidence, 2)}</td>
+        </tr>`
+      ).join('') : '<tr><td colspan="5" class="empty">No 5D assessments recorded yet</td></tr>';
+      $('risk-5d-tbody').querySelectorAll('tr[data-risk-id]').forEach((tr) => {
+        tr.onclick = () => {
+          $('radar-agent-select').value = tr.dataset.riskId;
+          render5DRadar(d);
+          openDrawer('5D Assessment: ' + tr.dataset.riskId, risk5d[tr.dataset.riskId]);
+        };
+      });
+    }
+
+    function renderGraph(d) {
+      const rel = d.interaction_relationships || {};
+      const gstat = d.graph_backend_status || {};
+      $('graph-backend-pill').className = 'pill ' + (gstat.healthy ? 'pill-ok' : 'pill-neutral');
+      $('graph-backend-pill').textContent = `Backend: ${gstat.backend || 'local'} (${gstat.healthy ? 'healthy' : 'standby'})`;
+      $('nav-graph').textContent = gstat.backend === 'falkordb' ? 'FDB' : 'MEM';
+
+      const nodeSet = new Set(Object.keys(rel));
+      Object.values(rel).forEach((targets) => Object.keys(targets || {}).forEach((t) => nodeSet.add(t)));
+      const nodes = Array.from(nodeSet);
+      const statusMap = {};
+      (d.agent_status || []).forEach((a) => { statusMap[a.runtime_agent_id] = a.status; });
+
+      if (!nodes.length) {
+        $('graph-svg-wrap').innerHTML = '<div class="empty">No inter-agent graph edges observed yet</div>';
+      } else {
+        const w = 440, h = 260, cx = w / 2, cy = h / 2, rad = Math.min(95, 40 + nodes.length * 14);
+        const pos = {};
+        nodes.forEach((n, i) => {
+          const ang = (i * 2 * Math.PI) / nodes.length - Math.PI / 2;
+          pos[n] = [cx + rad * Math.cos(ang), cy + rad * Math.sin(ang)];
+        });
+        let lines = '';
+        Object.entries(rel).forEach(([src, targets]) => {
+          Object.entries(targets || {}).forEach(([dst, cnt]) => {
+            if (!pos[src] || !pos[dst]) return;
+            const [x1, y1] = pos[src], [x2, y2] = pos[dst];
+            const mx = (x1 + x2) / 2, my = (y1 + y2) / 2;
+            lines += `<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="${Math.min(4, 1 + cnt * 0.4)}"/>`;
+            lines += `<text x="${mx.toFixed(1)}" y="${(my - 4).toFixed(1)}" fill="#e6edf7" font-size="10" text-anchor="middle">${esc(cnt)}</text>`;
+          });
+        });
+        const circles = nodes.map((n) => {
+          const [x, y] = pos[n];
+          const st = statusMap[n] || 'ACTIVE';
+          const fill = st === 'QUARANTINED' ? '#ef4444' : st === 'SUSPICIOUS' ? '#f59e0b' : '#22c55e';
+          const short = n.replace('runtime-', '');
+          return `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="16" fill="#0e1526" stroke="${fill}" stroke-width="2.5"/>`
+            + `<text x="${x.toFixed(1)}" y="${(y + 4).toFixed(1)}" fill="#e6edf7" font-size="9" text-anchor="middle">${esc(short)}</text>`;
+        }).join('');
+        $('graph-svg-wrap').innerHTML = `<svg viewBox="0 0 440 260" width="440" height="250" role="img" aria-label="Agent Interaction Graph">${lines}${circles}</svg>`;
+      }
+
+      const ca = (d.risk_state && d.risk_state.collusion_assessment) || {};
+      const alerts = d.collusion_alerts || [];
+      $('collusion-summary').innerHTML = `<p class="small">State: ${statusPill(ca.state || 'NORMAL')} · Alerts: <strong class="mono">${alerts.length}</strong></p>`
+        + `<pre class="json-box">${esc(JSON.stringify({ collusion_assessment: ca, shared_interactions: rel }, null, 2))}</pre>`;
+    }
+
+    function renderInteractionsAndOrch(d) {
+      const items = d.recent_interactions || [];
+      const edgeItems = items.filter((e) => !String(e.event_type || '').startsWith('ORCHESTRATION_'));
+      const orchItems = items.filter((e) => String(e.event_type || '').startsWith('ORCHESTRATION_'));
+      $('nav-edge').textContent = edgeItems.length;
+      $('nav-orch').textContent = orchItems.length;
+      const coord = d.coordinator_status || {};
+      $('orch-backend-pill').textContent = 'Backend: ' + (coord.orchestrator_backend || 'langgraph');
+
+      $('edge-tbody').innerHTML = edgeItems.length ? edgeItems.slice(0, 40).map((e, i) =>
+        `<tr class="clickable" data-eidx="${i}">
+          <td class="mono small">${fmtTs(e.captured_at || e.timestamp)}</td>
+          <td class="mono small">${esc(e.event_type)}</td>
+          <td class="mono small">${esc(e.edge_id || '--')}</td>
+          <td class="mono small">${esc(e.source_runtime_id || e.issuer_runtime_id || '--')} &rarr; ${esc(e.target_runtime_id || e.subject_runtime_id || '--')}</td>
+          <td>${statusPill(e.decision || e.action || 'ALLOW')}</td>
+        </tr>`
+      ).join('') : '<tr><td colspan="5" class="empty">No edge authorization records yet</td></tr>';
+      $('edge-tbody').querySelectorAll('tr[data-eidx]').forEach((tr) => {
+        tr.onclick = () => openDrawer('Edge / Approval Metadata', edgeItems[Number(tr.dataset.eidx)]);
+      });
+
+      $('orch-tbody').innerHTML = orchItems.length ? orchItems.slice(0, 40).map((e, i) =>
+        `<tr class="clickable" data-oidx="${i}">
+          <td class="mono small">${fmtTs(e.captured_at || e.timestamp)}</td>
+          <td class="mono small">${esc(e.event_type)}</td>
+          <td class="mono small">${esc(e.workflow_id || e.trace_id || '--')}</td>
+          <td class="mono small">${esc(e.edge_id || '--')}</td>
+          <td class="mono small">${esc((e.source_agent && e.source_agent.runtime_id) || e.source_runtime_id || '--')} &rarr; ${esc((e.target_agent && e.target_agent.runtime_id) || e.target_runtime_id || '--')}</td>
+        </tr>`
+      ).join('') : '<tr><td colspan="5" class="empty">No orchestration workflow records yet</td></tr>';
+      $('orch-tbody').querySelectorAll('tr[data-oidx]').forEach((tr) => {
+        tr.onclick = () => openDrawer('Orchestration Step Event', orchItems[Number(tr.dataset.oidx)]);
+      });
+    }
+
+    function renderKafka(d) {
+      const k = d.kafka_status || {};
+      const dlq = k.quarantined_messages || [];
+      $('nav-dlq').textContent = dlq.length;
+      $('kafka-pill').className = 'pill ' + (k.configured ? (k.last_error ? 'pill-warn' : 'pill-ok') : 'pill-neutral');
+      $('kafka-pill').textContent = k.configured ? `Topic: ${k.topic || '--'} · DLQ: ${k.dlq_topic || '--'}` : 'Kafka: Disabled';
+      const kpis = [
+        ['Published', k.published ?? 0, `Errors: ${k.publish_errors ?? 0}`],
+        ['Consumed', k.consumed ?? 0, `Errors: ${k.consume_errors ?? 0}`],
+        ['Quarantined DLQ', k.persisted_quarantined_count ?? dlq.length, `Conflicts: ${k.receipt_conflicts ?? 0}`],
+        ['Retry Count', k.retry_count ?? 0, `Last Err: ${k.last_error || 'none'}`],
+      ];
+      $('kafka-kpis').innerHTML = kpis.map(([l, v, s]) =>
+        `<div class="kpi-card"><div class="kpi-label">${esc(l)}</div><div class="kpi-val">${esc(v)}</div><div class="kpi-sub mono">${esc(s)}</div></div>`
+      ).join('');
+      $('dlq-tbody').innerHTML = dlq.length ? dlq.map((r, i) =>
+        `<tr class="clickable" data-dlq="${i}">
+          <td class="mono">${esc(r.partition)}:${esc(r.offset)}</td>
+          <td>${statusPill(r.category)}</td>
+          <td class="mono small">${esc(r.edge_id || '--')}</td>
+          <td class="mono small">${esc(r.event_id || '--')}</td>
+          <td class="small">${esc(r.reason)}</td>
+          <td class="mono small">${fmtTs(r.quarantined_at)}</td>
+        </tr>`
+      ).join('') : '<tr><td colspan="6" class="empty">No quarantined poison messages</td></tr>';
+      $('dlq-tbody').querySelectorAll('tr[data-dlq]').forEach((tr) => {
+        tr.onclick = () => openDrawer('Quarantined Kafka Message', dlq[Number(tr.dataset.dlq)]);
+      });
+    }
+
+    function renderWorkers(d) {
+      const wh = d.worker_health || {};
+      const workers = wh.workers || [];
+      const batches = wh.recent_batches || [];
+      const coord = d.coordinator_status || {};
+      $('nav-workers').textContent = workers.length;
+      $('coord-meta-pill').textContent = `Coordinator: ${coord.coordinator_id || '--'} · Hydrated: ${coord.hydrated_batches ?? 0} · Dispatch: ${coord.dispatch_to_workers ? 'ON' : 'OFF'}`;
+
+      $('workers-tbody').innerHTML = workers.length ? workers.map((w) =>
+        `<tr>
+          <td class="mono">${esc(w.worker_id)}</td>
+          <td>${statusPill(w.status)}</td>
+          <td class="mono small">${fmtTs(w.last_heartbeat)}</td>
+          <td class="mono">${esc((w.metadata && w.metadata.concurrency) ?? 1)}</td>
+        </tr>`
+      ).join('') : '<tr><td colspan="4" class="empty">No distributed workers registered</td></tr>';
+
+      $('batches-tbody').innerHTML = batches.length ? batches.map((b) =>
+        `<tr>
+          <td class="mono small">${esc(b.batch_id)}</td>
+          <td class="mono small">${esc(b.worker_id)}</td>
+          <td class="mono small">${esc(b.edge_id)}</td>
+          <td class="mono">${esc(b.event_count)}</td>
+          <td class="mono">${b.processing_duration_seconds != null ? fmtNum(b.processing_duration_seconds * 1000, 2) : '--'}</td>
+          <td class="mono small">${fmtTs(b.processed_at)}</td>
+        </tr>`
+      ).join('') : '<tr><td colspan="6" class="empty">No coordinated worker batches applied yet</td></tr>';
+
+      if (!batches.length) {
+        $('batch-chart-wrap').innerHTML = '<div class="empty">Awaiting batch duration samples</div>';
+      } else {
+        const vals = batches.slice(0, 10).reverse().map((b) => ({
+          lbl: String(b.batch_id || '').slice(-6),
+          ms: Math.max(0.1, Number(b.processing_duration_seconds || 0) * 1000),
+        }));
+        const maxV = Math.max(...vals.map((v) => v.ms), 1);
+        const bw = Math.floor(340 / vals.length);
+        const bars = vals.map((v, i) => {
+          const bh = Math.max(6, (v.ms / maxV) * 140);
+          const x = 35 + i * bw, y = 160 - bh;
+          return `<rect x="${x}" y="${y.toFixed(1)}" width="${Math.max(10, bw - 8)}" height="${bh.toFixed(1)}" rx="3" fill="#38bdf8"/>`
+            + `<text x="${x + (bw - 8) / 2}" y="176" fill="#93a7c6" font-size="9" text-anchor="middle">${esc(v.lbl)}</text>`;
+        }).join('');
+        $('batch-chart-wrap').innerHTML = `<svg viewBox="0 0 400 185" width="400" height="175" role="img" aria-label="Batch Latency Chart">${bars}</svg>`;
+      }
+    }
+
+    function renderOPA(d) {
+      const opa = d.opa_status || {};
+      const decs = Object.entries(d.policy_decisions || {});
+      $('nav-opa').textContent = opa.evaluations_audited ?? decs.length;
+      $('opa-pill').className = 'pill ' + (opa.configured ? ((opa.failures_audited || 0) ? 'pill-warn' : 'pill-ok') : 'pill-neutral');
+      $('opa-pill').textContent = `Mode: ${opa.mode || 'unconfigured'} · Fail-closed: ${opa.fail_closed ? 'YES' : 'NO'}`;
+      $('opa-kpis').innerHTML = [
+        ['Endpoint', opa.endpoint || 'local', 'Authoritative policy evaluator'],
+        ['Evaluations Audited', opa.evaluations_audited ?? 0, 'Total OPA_POLICY_EVALUATION records'],
+        ['Failures Audited', opa.failures_audited ?? 0, 'OPA_EVALUATION_FAILED fail-closed events'],
+        ['Active Decisions', decs.length, 'Cached per-runtime policy actions'],
+      ].map(([l, v, s]) =>
+        `<div class="kpi-card"><div class="kpi-label">${esc(l)}</div><div class="kpi-val" style="font-size:15px;">${esc(v)}</div><div class="kpi-sub">${esc(s)}</div></div>`
+      ).join('');
+      $('opa-tbody').innerHTML = decs.length ? decs.map(([id, dec]) =>
+        `<tr>
+          <td class="mono">${esc(id)}</td>
+          <td>${statusPill(dec.action)}</td>
+          <td>${statusPill(dec.risk_level)}</td>
+          <td class="mono">${esc(dec.risk_score ?? 0)}</td>
+          <td class="small mono">${esc((dec.reasons || []).join(', ') || 'none')}</td>
+        </tr>`
+      ).join('') : '<tr><td colspan="5" class="empty">No policy decisions recorded yet</td></tr>';
+    }
+
+    function renderRecovery(d) {
+      const quar = d.quarantine_events || [];
+      const repl = d.replacement_events || [];
+      const rec = d.recovery_history || [];
+      $('nav-quar').textContent = quar.length;
+      $('quar-list').innerHTML = quar.length ? quar.map((q) => `<div class="small mono" style="margin-bottom:6px;">${esc(q.runtime_agent_id)} ${statusPill(q.status)}<br><span class="muted">${fmtTs(q.quarantined_at)}</span></div>`).join('') : '<div class="empty">No quarantined runtimes</div>';
+      $('repl-list').innerHTML = repl.length ? repl.map((r) => `<div class="small mono" style="margin-bottom:6px;">${esc(r.runtime_agent_id)} ${r.replacement_for ? '&larr; ' + esc(r.replacement_for) : '&rarr; ' + esc(r.replaced_by)}</div>`).join('') : '<div class="empty">No replacement pairs</div>';
+      $('rec-list').innerHTML = rec.length ? rec.map((r) => `<div class="small mono" style="margin-bottom:6px;">${esc(r.old_runtime_id || r.runtime_agent_id)} ${statusPill(r.state)} (attempt ${esc(r.attempt ?? 1)})</div>`).join('') : '<div class="empty">No pending recoveries</div>';
+    }
+
+    function renderAlertsAndAudit(d) {
+      const alerts = d.alerts || [];
+      $('nav-alerts').textContent = alerts.length;
+      const sev = $('alert-sev-filter').value;
+      const aq = ($('alert-search').value || '').toLowerCase();
+      const fAlerts = alerts.filter((a) => {
+        if (sev !== 'ALL' && a.severity !== sev) return false;
+        if (aq && !`${a.title} ${a.category} ${a.runtime_agent_id}`.toLowerCase().includes(aq)) return false;
+        return true;
+      });
+      $('alerts-tbody').innerHTML = fAlerts.length ? fAlerts.map((a, i) =>
+        `<tr class="clickable" data-aidx="${i}">
+          <td>${statusPill(a.severity)}</td>
+          <td class="mono small">${esc(a.category)}</td>
+          <td class="mono small">${esc(a.runtime_agent_id || '--')}</td>
+          <td class="small">${esc(a.title)}</td>
+          <td class="mono small">${fmtTs(a.timestamp)}</td>
+        </tr>`
+      ).join('') : '<tr><td colspan="5" class="empty">No alerts matching filter</td></tr>';
+      $('alerts-tbody').querySelectorAll('tr[data-aidx]').forEach((tr) => {
+        tr.onclick = () => openDrawer('Alert Detail', fAlerts[Number(tr.dataset.aidx)]);
+      });
+
+      const audit = d.audit_trail || [];
+      $('nav-audit').textContent = audit.length;
+      const auq = ($('audit-search').value || '').toLowerCase();
+      const fAudit = audit.filter((e) => !auq || JSON.stringify(e).toLowerCase().includes(auq));
+      $('audit-tbody').innerHTML = fAudit.length ? fAudit.slice(0, 80).map((e, i) =>
+        `<tr class="clickable" data-auidx="${i}">
+          <td class="mono small">${esc(e.seq ?? i + 1)}</td>
+          <td class="mono small">${esc(e.event_type)}</td>
+          <td class="mono small">${fmtTs(e.captured_at || e.recorded_at || e.timestamp)}</td>
+          <td class="mono small">${esc(e.agent_id || e.source_runtime_id || e.worker_id || '--')}</td>
+          <td class="mono small">${esc(e.edge_id || e.trace_id || '--')}</td>
+        </tr>`
+      ).join('') : '<tr><td colspan="5" class="empty">No audit records matching filter</td></tr>';
+      $('audit-tbody').querySelectorAll('tr[data-auidx]').forEach((tr) => {
+        tr.onclick = () => openDrawer('Audit Event Record', fAudit[Number(tr.dataset.auidx)]);
+      });
+    }
+
+    function renderBenchmarks(b) {
+      lastBenchmarks = b;
+      const runs = (b && b.runs) || [];
+      const sum = (b && b.summary) || [];
+      $('nav-bench').textContent = runs.length || '--';
+      if (!runs.length) {
+        $('bench-summary-box').innerHTML = '<div class="empty">No benchmark results persisted yet. Admins can click "Admin: Run 6-Scenario Benchmark".</div>';
+        $('bench-chart-wrap').innerHTML = '<div class="empty">Run benchmark to plot scenario precision/recall/FPR</div>';
+        $('bench-tbody').innerHTML = '<tr><td colspan="9" class="empty">No benchmark runs loaded</td></tr>';
+        return;
+      }
+      $('bench-summary-box').innerHTML = sum.map((s) =>
+        `<div style="margin-bottom:6px;" class="mono small"><strong>${esc(s.scenario)}</strong>: Edge ${fmtNum(s.avg_edge_match, 1)}/20 · P=${s.precision ?? '--'} R=${s.recall ?? '--'} F1=${s.f1 ?? '--'} FPR=${s.fpr ?? '--'}</div>`
+      ).join('');
+      const w = 400, bw = Math.floor(340 / Math.max(1, sum.length));
+      const bars = sum.map((s, i) => {
+        const x = 35 + i * bw;
+        const val = s.scenario === 'normal_operation' ? (1 - Number(s.fpr || 0)) : Number(s.f1 || 0);
+        const bh = Math.max(6, val * 130);
+        const col = val >= 0.9 ? '#22c55e' : '#f59e0b';
+        return `<rect x="${x}" y="${(155 - bh).toFixed(1)}" width="${Math.max(12, bw - 10)}" height="${bh.toFixed(1)}" rx="3" fill="${col}"/>`
+          + `<text x="${x + (bw - 10) / 2}" y="172" fill="#93a7c6" font-size="8" text-anchor="middle">${esc(String(s.scenario).slice(0, 7))}</text>`;
+      }).join('');
+      $('bench-chart-wrap').innerHTML = `<svg viewBox="0 0 400 185" width="400" height="175" role="img" aria-label="Benchmark Score Chart">${bars}</svg>`;
+
+      $('bench-tbody').innerHTML = runs.map((r) =>
+        `<tr>
+          <td class="mono small">${esc(r.scenario)}</td>
+          <td class="mono">${esc(r.seed)}</td>
+          <td class="mono">${esc(r.matched_edge_expectations)}/${esc(r.events)}</td>
+          <td class="mono">${r.precision != null ? fmtNum(r.precision, 2) : '--'}</td>
+          <td class="mono">${r.recall != null ? fmtNum(r.recall, 2) : '--'}</td>
+          <td class="mono">${r.f1 != null ? fmtNum(r.f1, 2) : '--'}</td>
+          <td class="mono">${r.false_positive_rate != null ? fmtNum(r.false_positive_rate, 2) : '--'}</td>
+          <td class="mono">${fmtNum(r.events_per_second, 0)}</td>
+          <td class="mono">${fmtNum(r.processing_latency_p50_ms, 2)}</td>
+        </tr>`
+      ).join('');
+    }
+
+    function renderSystem(d) {
+      const sys = d.system_health || {};
+      $('nav-auth').textContent = sys.auth_enabled ? 'AUTH' : 'OPEN';
+      $('sys-flags').innerHTML = Object.entries(sys).map(([k, v]) =>
+        `<div style="display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px solid var(--border);" class="small mono">
+          <span class="muted">${esc(k)}</span><span>${typeof v === 'boolean' ? statusPill(v ? 'OK' : 'OFF') : esc(v ?? '--')}</span>
+        </div>`
+      ).join('');
+      $('det-config-box').textContent = JSON.stringify(d.detection_config || {}, null, 2);
+    }
+
+    async function refreshSnapshot() {
+      const r = await fetch('/api/snapshot', { cache: 'no-store', headers: authHeaders('reader') });
+      if (r.status === 401 || r.status === 403) {
+        $('auth-banner').classList.add('show');
+        $('auth-banner-msg').textContent = `Authorization rejected (HTTP ${r.status}). Apply a valid Bearer token.`;
+        $('refresh-status').textContent = `Auth required (HTTP ${r.status})`;
+        return;
+      }
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      $('auth-banner').classList.remove('show');
+      const d = await r.json();
+      lastSnapshot = d;
+      renderOverview(d);
+      renderAgents(d);
+      render5DRadar(d);
+      renderGraph(d);
+      renderInteractionsAndOrch(d);
+      renderKafka(d);
+      renderWorkers(d);
+      renderOPA(d);
+      renderRecovery(d);
+      renderAlertsAndAudit(d);
+      renderSystem(d);
+      $('refresh-status').textContent = 'Live synced at ' + new Date().toLocaleTimeString();
+    }
+
+    async function refreshBenchmarks() {
+      try {
+        const r = await fetch('/api/benchmarks', { cache: 'no-store', headers: authHeaders('reader') });
+        if (r.ok) renderBenchmarks(await r.json());
+      } catch (_) {}
+    }
+
+    async function refreshAll() {
+      try {
+        await refreshSnapshot();
+        await refreshBenchmarks();
+      } catch (e) {
+        $('refresh-status').textContent = 'Snapshot error: ' + e.message;
+      }
+    }
+
+    // Filters + Form handlers
+    ['agent-search', 'agent-status-filter'].forEach((id) => $(id).addEventListener('input', () => lastSnapshot && renderAgents(lastSnapshot)));
+    $('radar-agent-select').addEventListener('change', () => lastSnapshot && render5DRadar(lastSnapshot));
+    ['alert-sev-filter', 'alert-search', 'audit-search'].forEach((id) => $(id).addEventListener('input', () => lastSnapshot && renderAlertsAndAudit(lastSnapshot)));
+
+    $('edge-submit-form').onsubmit = async (ev) => {
+      ev.preventDefault();
+      const payload = {
+        request_id: 'dash-' + Date.now(),
+        trace_id: 'dash-trace-' + Date.now(),
+        edge_id: $('edge-id-in').value.trim(),
+        source_runtime_id: $('edge-src-in').value.trim(),
+        target_runtime_id: $('edge-dst-in').value.trim(),
+        action: $('edge-act-in').value.trim(),
+        requested_permission: $('edge-perm-in').value.trim(),
+        resource_id: $('edge-res-in').value.trim() || null,
+      };
+      try {
+        const r = await fetch('/api/edge-requests', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders('reader') },
+          body: JSON.stringify(payload),
+        });
+        const res = await r.json();
+        $('edge-submit-result').textContent = `HTTP ${r.status}: ` + JSON.stringify(res);
+        refreshAll();
+      } catch (e) {
+        $('edge-submit-result').textContent = 'Submit error: ' + e.message;
+      }
+    };
+
+    $('resume-recovery-btn').onclick = async () => {
+      if (!confirm('Confirm admin action: resume pending quarantine recoveries?')) return;
+      try {
+        const r = await fetch('/api/admin/resume-recovery', { method: 'POST', headers: authHeaders('admin') });
+        const res = await r.json();
+        openDrawer(`Admin Resume Recovery (HTTP ${r.status})`, res);
+        refreshAll();
+      } catch (e) {
+        alert('Recovery request failed: ' + e.message);
+      }
+    };
+
+    $('run-bench-btn').onclick = async () => {
+      if (!confirm('Run 6-scenario security evaluation benchmark (takes ~0.2s)?')) return;
+      try {
+        const r = await fetch('/api/admin/run-benchmarks', { method: 'POST', headers: authHeaders('admin') });
+        const res = await r.json();
+        if (r.ok) renderBenchmarks(res);
+        else openDrawer(`Admin Benchmark Error (HTTP ${r.status})`, res);
+      } catch (e) {
+        alert('Benchmark failed: ' + e.message);
+      }
+    };
+
+    function resetTimer() {
+      if (pollTimer) clearInterval(pollTimer);
+      if (!pollPaused) pollTimer = setInterval(refreshSnapshot, Number($('poll-interval').value));
+    }
+    $('poll-interval').onchange = resetTimer;
+    $('toggle-poll').onclick = () => {
+      pollPaused = !pollPaused;
+      $('toggle-poll').textContent = pollPaused ? 'Resume' : 'Pause';
+      resetTimer();
+    };
+    $('refresh-now').onclick = refreshAll;
+
+    refreshAll();
+    resetTimer();
+  </script>
+</body>
+</html>

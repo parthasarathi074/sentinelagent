@@ -5,6 +5,7 @@ import argparse
 import json
 import logging
 import os
+import socket
 import sys
 import time
 from pathlib import Path
@@ -22,7 +23,10 @@ from sentinelagent.falkordb_graph import (  # noqa: E402
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--worker-id", default=os.getenv("SENTINEL_WORKER_ID", f"worker-{os.getpid()}"))
+    parser.add_argument(
+        "--worker-id",
+        default=os.getenv("SENTINEL_WORKER_ID") or f"worker-{socket.gethostname()}-{os.getpid()}",
+    )
     parser.add_argument(
         "--coordination-db",
         type=Path,

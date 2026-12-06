@@ -219,11 +219,23 @@ class LocalAgentOrchestrator:
         # Keep the durable decision record metadata-only. Never record the
         # operation body, signature, or private-key material. The event sink
         # is fail-closed: gateway execution cannot proceed if auditing fails.
+        resolved_edge_id = edge_id if isinstance(edge_id, str) and edge_id.strip() else None
+        if resolved_edge_id is None and issuer_runtime_id and subject_runtime_id:
+            try:
+                src_log = self._registry.get(issuer_runtime_id).logical_agent_id
+                dst_log = self._registry.get(subject_runtime_id).logical_agent_id
+                resolved_edge_id = f"edge-{src_log}-{dst_log}"
+            except KeyError:
+                resolved_edge_id = f"edge-{issuer_runtime_id}-{subject_runtime_id}"
+        if resolved_edge_id is None:
+            resolved_edge_id = "default-edge"
+
         event = {
             "event_id": str(uuid4()),
             "event_type": "APPROVAL_VERIFICATION",
             "schema_version": "1.0",
             "timestamp": utc_now(),
+            "edge_id": resolved_edge_id,
             "approval_id": (
                 approval.approval_id
                 if isinstance(approval, Approval)
@@ -254,7 +266,7 @@ class LocalAgentOrchestrator:
             action="EXECUTE_APPROVED_OPERATION",
             request_id=request_id,
             trace_id=trace_id,
-            edge_id=edge_id,
+            edge_id=resolved_edge_id,
             resource_id=resource_id,
         )
         return ApprovedOperationResult(

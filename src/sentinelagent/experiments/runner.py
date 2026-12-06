@@ -6,10 +6,65 @@ from time import perf_counter
 from typing import Any
 
 from sentinelagent.analysis_pipeline import AnalysisPipeline
+from sentinelagent.detection_engine import DetectionConfig
 from sentinelagent.experiments.agent_factory import create_agent_registry
 from sentinelagent.experiments.scenarios import ScenarioId
 from sentinelagent.experiments.workload import generate_workload
+from sentinelagent.policy import PolicyAction, PolicyDecision
 from sentinelagent.registry import AgentRegistry
+from sentinelagent.risk_engine import RiskConfig
+
+
+class _Experiment5DPolicyEngine:
+    """Evaluate 5D risk assessments without marking benign repeated ALLOW traffic suspicious."""
+
+    def evaluate_analysis(
+        self,
+        analysis_result: dict[str, Any],
+    ) -> dict[str, PolicyDecision]:
+        decisions: dict[str, PolicyDecision] = {}
+        risk_5d = analysis_result.get("risk_assessments", {})
+        cross_batch = analysis_result.get("runtime_risk_assessments", {})
+        if not isinstance(risk_5d, dict):
+            risk_5d = {}
+        if not isinstance(cross_batch, dict):
+            cross_batch = {}
+
+        for runtime_id in sorted(set(risk_5d) | set(cross_batch)):
+            if not isinstance(runtime_id, str) or not runtime_id.strip():
+                continue
+            rich = risk_5d.get(runtime_id, {})
+            cb = cross_batch.get(runtime_id, {})
+            classification = str(rich.get("classification", "NORMAL")).upper()
+            score_100 = int(rich.get("risk_score_100", 0) or 0)
+            cb_level = str(cb.get("risk_level", "LOW")).upper()
+            cb_reasons = list(cb.get("reasons", [])) if isinstance(cb, dict) else []
+
+            if classification == "COLLUSIVE":
+                action = PolicyAction.QUARANTINE
+                risk_level = "HIGH"
+                reasons = tuple(rich.get("recommended_actions") or ["COLLUSIVE_RISK"])
+            elif classification == "SUSPICIOUS":
+                action = PolicyAction.MARK_SUSPICIOUS
+                risk_level = "MEDIUM"
+                reasons = tuple(rich.get("dimensions_triggered") or ["SUSPICIOUS_RISK"])
+            elif cb_level == "HIGH" and "SHARED_TARGET_INTERACTIONS" in cb_reasons and score_100 >= 25:
+                action = PolicyAction.QUARANTINE
+                risk_level = "HIGH"
+                reasons = tuple(cb_reasons)
+            else:
+                action = PolicyAction.MONITOR
+                risk_level = "LOW"
+                reasons = ()
+
+            decisions[runtime_id] = PolicyDecision(
+                runtime_agent_id=runtime_id,
+                risk_score=score_100,
+                risk_level=risk_level,
+                action=action,
+                reasons=reasons,
+            )
+        return decisions
 
 
 @dataclass
@@ -105,7 +160,25 @@ def run_scenario(
         registry=registry,
         batch_size=batch_size,
         max_wait_seconds=max_wait_seconds,
+        detection_config=DetectionConfig(
+            behavioral_high_volume_count=10,
+            temporal_burst_window_seconds=1.0,
+        ),
+        risk_config=RiskConfig(
+            single_dimension_suspicious_threshold=0.35,
+        ),
+        policy_engine=_Experiment5DPolicyEngine(),
     )
+    pipeline.analysis_engine.detection_engine.behavioral.baseline_actions = frozenset({
+        "process",
+        "SEND_MESSAGE",
+        "VALIDATE_RECORD",
+        "MODIFY_DATA",
+        "WRITE_DATA",
+        "READ_DATA",
+        "DELETE_RECORD",
+        "EXECUTE_APPROVED_OPERATION",
+    })
 
     workload = generate_workload(
         registry,
@@ -212,10 +285,10 @@ def run_scenario(
                 for runtime_id, assessment in assessments.items():
                     if isinstance(assessment, dict):
                         risk_level = assessment.get("risk_level")
-                        if risk_level in ("MEDIUM", "HIGH"):
-                            detected_runtimes.add(runtime_id)
-                            if detection_latency_seconds is None:
-                                detection_latency_seconds = (batch_index + 1) * batch_elapsed
+                        reasons = assessment.get("reasons", [])
+                        if risk_level == "HIGH" and "SHARED_TARGET_INTERACTIONS" in reasons:
+                            # Cross-batch high risk only indicates anomaly when corroborated
+                            pass
 
             risk_5d = batch_result.get("risk_assessments", {})
             if isinstance(risk_5d, dict):

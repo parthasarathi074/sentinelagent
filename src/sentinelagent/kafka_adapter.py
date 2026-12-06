@@ -6,6 +6,7 @@ offsets are committed.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -15,6 +16,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from sentinelagent.models import utc_now
 from sentinelagent.persistent_event_stream import PersistentEventStream
 
 
@@ -56,12 +58,74 @@ def partition_for_edge(edge_id: str, num_partitions: int) -> int:
     return zlib.crc32(edge_id.encode("utf-8")) % num_partitions
 
 
+_SENSITIVE_PREVIEW_KEYS = frozenset(
+    {
+        "password",
+        "secret",
+        "token",
+        "api_key",
+        "private_key",
+        "credentials_reference",
+        "sasl_password",
+        "signature",
+    }
+)
+
+
+def _sanitize_raw_preview(raw_bytes: bytes | None, *, max_len: int = 400) -> str:
+    if not raw_bytes:
+        return ""
+    text = raw_bytes.decode("utf-8", errors="replace")
+    try:
+        parsed = json.loads(text)
+    except Exception:
+        return text[:max_len]
+    if isinstance(parsed, dict):
+        safe_dict = {
+            k: ("[REDACTED]" if str(k).lower() in _SENSITIVE_PREVIEW_KEYS else v)
+            for k, v in parsed.items()
+        }
+        return json.dumps(safe_dict, sort_keys=True, ensure_ascii=False)[:max_len]
+    return text[:max_len]
+
+
+@dataclass(frozen=True)
+class KafkaQuarantineRecord:
+    """Durable evidence record for a quarantined Kafka poison or conflicting message."""
+
+    topic: str
+    partition: int
+    offset: int
+    raw_key: str | None
+    payload_sha256: str
+    category: str
+    reason: str
+    dlq_topic: str | None
+    quarantined_at: str
+    raw_preview: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "topic": self.topic,
+            "partition": self.partition,
+            "offset": self.offset,
+            "raw_key": self.raw_key,
+            "payload_sha256": self.payload_sha256,
+            "category": self.category,
+            "reason": self.reason,
+            "dlq_topic": self.dlq_topic,
+            "quarantined_at": self.quarantined_at,
+            "raw_preview": self.raw_preview,
+        }
+
+
 @dataclass(frozen=True)
 class KafkaConfig:
     """Environment-driven Kafka broker, topic, partition, and security settings."""
 
     bootstrap_servers: str = "localhost:9092"
     topic: str = _DEFAULT_TOPIC
+    dlq_topic: str | None = f"{_DEFAULT_TOPIC}.dlq"
     consumer_group: str = "sentinelagent-coordinator"
     security_protocol: str = "PLAINTEXT"
     num_partitions: int = 3
@@ -79,6 +143,10 @@ class KafkaConfig:
             raise ValueError("KAFKA_BOOTSTRAP_SERVERS must be a non-empty string")
         if not isinstance(self.topic, str) or not self.topic.strip():
             raise ValueError("KAFKA_TOPIC must be a non-empty string")
+        if self.dlq_topic is not None and (
+            not isinstance(self.dlq_topic, str) or not self.dlq_topic.strip()
+        ):
+            raise ValueError("KAFKA_DLQ_TOPIC must be a non-empty string or None")
         if not isinstance(self.consumer_group, str) or not self.consumer_group.strip():
             raise ValueError("KAFKA_CONSUMER_GROUP must be a non-empty string")
         protocol = self.security_protocol.strip().upper()
@@ -99,6 +167,8 @@ class KafkaConfig:
         env = os.environ if environ is None else environ
         bootstrap = env.get("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
         topic = env.get("KAFKA_TOPIC", _DEFAULT_TOPIC)
+        dlq_env = env.get("KAFKA_DLQ_TOPIC")
+        dlq_topic = (f"{topic}.dlq" if dlq_env is None else (dlq_env.strip() or None))
         group = env.get("KAFKA_CONSUMER_GROUP", "sentinelagent-coordinator")
         protocol = env.get("KAFKA_SECURITY_PROTOCOL", "PLAINTEXT")
         partitions = int(env.get("KAFKA_PARTITIONS", "3"))
@@ -108,6 +178,7 @@ class KafkaConfig:
         return cls(
             bootstrap_servers=bootstrap,
             topic=topic,
+            dlq_topic=dlq_topic,
             consumer_group=group,
             security_protocol=protocol,
             num_partitions=partitions,
@@ -157,23 +228,25 @@ class KafkaConfig:
 def ensure_kafka_topic(
     config: KafkaConfig,
     *,
+    topic_name: str | None = None,
     admin_client: Any = None,
     timeout: float = 10.0,
 ) -> bool:
     """Create the configured Kafka topic if missing. Return True if created, False if existing."""
+    target_topic = topic_name or config.topic
     if admin_client is None:
         _, _, AdminClient, NewTopic, _, _ = _load_kafka()
         admin_client = AdminClient(
             {
+                **config._security_options(),
                 "bootstrap.servers": config.bootstrap_servers,
-                "security.protocol": config.security_protocol,
             }
         )
     else:
         NewTopic = None
 
-    metadata = admin_client.list_topics(topic=config.topic, timeout=timeout)
-    existing_topic = metadata.topics.get(config.topic)
+    metadata = admin_client.list_topics(topic=target_topic, timeout=timeout)
+    existing_topic = metadata.topics.get(target_topic)
     if existing_topic is not None and getattr(existing_topic, "error", None) is None:
         return False
 
@@ -182,16 +255,23 @@ def ensure_kafka_topic(
     futures = admin_client.create_topics(
         [
             NewTopic(
-                config.topic,
+                target_topic,
                 num_partitions=config.num_partitions,
                 replication_factor=config.replication_factor,
             )
         ],
         operation_timeout=timeout,
     )
-    future = futures.get(config.topic)
+    future = futures.get(target_topic)
     if future is not None:
-        future.result(timeout=timeout)
+        try:
+            future.result(timeout=timeout)
+        except Exception as exc:
+            err_obj = exc.args[0] if getattr(exc, "args", None) else None
+            err_code = err_obj.code() if hasattr(err_obj, "code") and callable(err_obj.code) else None
+            if err_code == 36 or "TOPIC_ALREADY_EXISTS" in str(exc):
+                return False
+            raise
     return True
 
 
@@ -371,7 +451,7 @@ class KafkaEventConsumer:
             connection_options=config._security_options(),
         )
 
-    def _poll(self, timeout: float) -> tuple[dict[str, Any], Any] | None:
+    def _poll_raw(self, timeout: float) -> Any | None:
         last_error: Exception | None = None
         for attempt in range(self.max_poll_retries + 1):
             try:
@@ -404,44 +484,218 @@ class KafkaEventConsumer:
                     raise KafkaDisconnectedError(f"Kafka broker error: {err_text}")
                 raise RuntimeError(f"Kafka consumer error: {err_text}")
 
-            value = json.loads(message.value().decode("utf-8"))
-            if not isinstance(value, dict):
-                raise ValueError("Kafka event payload must decode to a JSON object")
-            return value, message
+            return message
 
         raise KafkaDisconnectedError(
             f"Kafka consumer poll exhausted retries: {type(last_error).__name__}"
         ) from last_error
 
+    def _poll(self, timeout: float) -> tuple[dict[str, Any], Any] | None:
+        message = self._poll_raw(timeout)
+        if message is None:
+            return None
+        value = json.loads(message.value().decode("utf-8"))
+        if not isinstance(value, dict):
+            raise ValueError("Kafka event payload must decode to a JSON object")
+        return value, message
+
     def poll(self, timeout: float = 1.0) -> dict[str, Any] | None:
         delivery = self._poll(timeout)
         return delivery[0] if delivery is not None else None
 
-    def stage_next(self, stream: PersistentEventStream, timeout: float = 1.0) -> bool:
-        """Stage one versioned event durably before acknowledging its Kafka offset."""
-        delivery = self._poll(timeout)
-        if delivery is None:
-            return False
-        event, message = delivery
-        if event.get("schema_version") != "1.0":
-            raise ValueError("Unsupported Kafka event schema version")
-        for field_name in ("event_id", "edge_id", "event_type"):
-            if (
-                not isinstance(event.get(field_name), str)
-                or not event[field_name].strip()
-            ):
-                raise ValueError(f"Kafka event requires a non-empty {field_name}")
-        if message.key() != event["edge_id"].encode("utf-8"):
-            raise ValueError("Kafka message key must match the event edge ID")
+    @staticmethod
+    def _quarantine_category(exc: Exception) -> str:
+        if isinstance(exc, (UnicodeDecodeError, json.JSONDecodeError)):
+            return "MALFORMED_JSON"
+        msg = str(exc).lower()
+        if "receipt conflicts" in msg:
+            return "RECEIPT_CONFLICT"
+        if "json object" in msg:
+            return "MALFORMED_JSON"
+        return "MALFORMED_SCHEMA"
 
-        receipt_id = json.dumps(
-            [event["edge_id"], event["event_id"]], separators=(",", ":")
+    def _quarantine_message(
+        self,
+        message: Any,
+        exc: Exception,
+        *,
+        quarantine_store: Any,
+        dlq_publisher: KafkaEventPublisher | None = None,
+        on_quarantine: Callable[[KafkaQuarantineRecord], None] | None = None,
+    ) -> KafkaQuarantineRecord:
+        raw_bytes: bytes = message.value() or b""
+        raw_key_bytes: bytes | None = message.key()
+        raw_key = (
+            raw_key_bytes.decode("utf-8", errors="replace")
+            if isinstance(raw_key_bytes, (bytes, bytearray))
+            else (str(raw_key_bytes) if raw_key_bytes is not None else None)
         )
-        stream.publish(event, receipt=(f"kafka:{self.topic}", receipt_id))
+        topic = message.topic() if callable(getattr(message, "topic", None)) else self.topic
+        partition = message.partition() if callable(getattr(message, "partition", None)) else 0
+        offset = message.offset() if callable(getattr(message, "offset", None)) else -1
+        payload_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        category = self._quarantine_category(exc)
+        reason = str(exc)[:300]
+        now = utc_now()
+        dlq_topic = dlq_publisher.topic if dlq_publisher is not None else None
+        raw_preview = _sanitize_raw_preview(raw_bytes)
+
+        already = False
+        has_fn = getattr(quarantine_store, "has_quarantined_kafka_message", None)
+        if callable(has_fn):
+            already = bool(has_fn(topic, partition, offset, payload_sha256))
+
+        if not already:
+            if dlq_publisher is not None:
+                dlq_event = {
+                    "event_id": f"dlq:{topic}:{partition}:{offset}:{payload_sha256[:12]}",
+                    "event_type": "KAFKA_DEAD_LETTER",
+                    "schema_version": "1.0",
+                    "timestamp": now,
+                    "edge_id": raw_key or "quarantine-dlq",
+                    "source_topic": topic,
+                    "partition": partition,
+                    "offset": offset,
+                    "raw_key": raw_key,
+                    "payload_sha256": payload_sha256,
+                    "category": category,
+                    "reason": reason,
+                    "raw_preview": raw_preview,
+                }
+                dlq_publisher.publish_and_confirm(
+                    dlq_event,
+                    edge_id=raw_key or "quarantine-dlq",
+                )
+
+            audit_event = {
+                "event_type": (
+                    "KAFKA_RECEIPT_CONFLICT_QUARANTINED"
+                    if category == "RECEIPT_CONFLICT"
+                    else "KAFKA_MESSAGE_QUARANTINED"
+                ),
+                "captured_at": now,
+                "topic": topic,
+                "partition": partition,
+                "offset": offset,
+                "raw_key": raw_key,
+                "payload_sha256": payload_sha256,
+                "category": category,
+                "reason": reason,
+                "dlq_topic": dlq_topic,
+            }
+            quarantine_store.record_quarantined_kafka_message(
+                topic=topic,
+                partition=partition,
+                offset=offset,
+                raw_key=raw_key,
+                payload_sha256=payload_sha256,
+                category=category,
+                reason=reason,
+                dlq_topic=dlq_topic,
+                quarantined_at=now,
+                raw_preview=raw_preview,
+                audit_event=audit_event,
+            )
+
         offsets = self.consumer.commit(message=message, asynchronous=False)
-        if offsets and any(offset.error is not None for offset in offsets):
+        if offsets and any(offset_res.error is not None for offset_res in offsets):
+            raise RuntimeError("Kafka offset commit failed after quarantine")
+
+        record = KafkaQuarantineRecord(
+            topic=topic,
+            partition=partition,
+            offset=offset,
+            raw_key=raw_key,
+            payload_sha256=payload_sha256,
+            category=category,
+            reason=reason,
+            dlq_topic=dlq_topic,
+            quarantined_at=now,
+            raw_preview=raw_preview,
+        )
+        if on_quarantine is not None:
+            on_quarantine(record)
+        logger.warning(
+            "kafka_message_quarantined topic=%s partition=%d offset=%d category=%s dlq_topic=%s reason=%s",
+            topic,
+            partition,
+            offset,
+            category,
+            dlq_topic,
+            reason,
+        )
+        return record
+
+    def _stage_next_status(
+        self,
+        stream: Any,
+        timeout: float = 1.0,
+        *,
+        quarantine_store: Any | None = None,
+        dlq_publisher: KafkaEventPublisher | None = None,
+        on_quarantine: Callable[[KafkaQuarantineRecord], None] | None = None,
+    ) -> str:
+        message = self._poll_raw(timeout)
+        if message is None:
+            return "EMPTY"
+
+        try:
+            raw_val = message.value()
+            if not isinstance(raw_val, (bytes, bytearray)):
+                raise ValueError("Kafka event payload must decode to a JSON object")
+            event = json.loads(raw_val.decode("utf-8"))
+            if not isinstance(event, dict):
+                raise ValueError("Kafka event payload must decode to a JSON object")
+            if event.get("schema_version") != "1.0":
+                raise ValueError("Unsupported Kafka event schema version")
+            for field_name in ("event_id", "edge_id", "event_type"):
+                if (
+                    not isinstance(event.get(field_name), str)
+                    or not event[field_name].strip()
+                ):
+                    raise ValueError(f"Kafka event requires a non-empty {field_name}")
+            if message.key() != event["edge_id"].encode("utf-8"):
+                raise ValueError("Kafka message key must match the event edge ID")
+
+            receipt_id = json.dumps(
+                [event["edge_id"], event["event_id"]], separators=(",", ":")
+            )
+            stream.publish(event, receipt=(f"kafka:{self.topic}", receipt_id))
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError, TypeError) as exc:
+            if quarantine_store is None:
+                raise
+            self._quarantine_message(
+                message,
+                exc,
+                quarantine_store=quarantine_store,
+                dlq_publisher=dlq_publisher,
+                on_quarantine=on_quarantine,
+            )
+            return "QUARANTINED"
+
+        offsets = self.consumer.commit(message=message, asynchronous=False)
+        if offsets and any(offset_res.error is not None for offset_res in offsets):
             raise RuntimeError("Kafka offset commit failed")
-        return True
+        return "STAGED"
+
+    def stage_next(
+        self,
+        stream: PersistentEventStream,
+        timeout: float = 1.0,
+        *,
+        quarantine_store: Any | None = None,
+        dlq_publisher: KafkaEventPublisher | None = None,
+        on_quarantine: Callable[[KafkaQuarantineRecord], None] | None = None,
+    ) -> bool:
+        """Stage one versioned event durably before acknowledging its Kafka offset."""
+        status = self._stage_next_status(
+            stream,
+            timeout=timeout,
+            quarantine_store=quarantine_store,
+            dlq_publisher=dlq_publisher,
+            on_quarantine=on_quarantine,
+        )
+        return status == "STAGED"
 
     def stage_batch(
         self,
@@ -449,15 +703,26 @@ class KafkaEventConsumer:
         *,
         max_events: int = 100,
         timeout: float = 0.5,
+        quarantine_store: Any | None = None,
+        dlq_publisher: KafkaEventPublisher | None = None,
+        on_quarantine: Callable[[KafkaQuarantineRecord], None] | None = None,
     ) -> int:
         """Drain and durably stage up to ``max_events`` available messages."""
         if max_events < 1:
             raise ValueError("max_events must be a positive integer")
         staged = 0
         for _ in range(max_events):
-            if not self.stage_next(stream, timeout=timeout):
+            status = self._stage_next_status(
+                stream,
+                timeout=timeout,
+                quarantine_store=quarantine_store,
+                dlq_publisher=dlq_publisher,
+                on_quarantine=on_quarantine,
+            )
+            if status == "EMPTY":
                 break
-            staged += 1
+            if status == "STAGED":
+                staged += 1
         return staged
 
     def seek_to_beginning(self, partitions: list[int] | None = None) -> None:
@@ -482,9 +747,8 @@ class KafkaEventConsumer:
                     TopicPartition(tp.topic, tp.partition, OFFSET_BEGINNING)
                     for tp in assignment
                 ]
+        # OFFSET_BEGINNING in assign() sets the initial replay position.
         self.consumer.assign(targets)
-        for tp in targets:
-            self.consumer.seek(tp)
 
     def commit(self) -> None:
         self.consumer.commit(asynchronous=False)

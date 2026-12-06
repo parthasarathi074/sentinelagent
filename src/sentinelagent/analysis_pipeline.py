@@ -13,7 +13,8 @@ from sentinelagent.falkordb_graph import FalkorDBInteractionGraph
 from sentinelagent.metrics import Metrics
 from sentinelagent.micro_batch import MicroBatchProcessor
 from sentinelagent.models import EdgeRequest, EdgeResult
-from sentinelagent.policy import PolicyEngine
+from sentinelagent.opa_client import OPAPolicyEngine
+from sentinelagent.policy import PolicyAction, PolicyDecision, PolicyEngine
 from sentinelagent.policy_enforcer import PolicyEnforcer
 from sentinelagent.recovery import PipelineRecoveryManager
 from sentinelagent.registry import AgentRegistry
@@ -81,7 +82,11 @@ class AnalysisPipeline:
         self._latest_risk_assessments: dict[str, Any] = {}
         self._latest_policy_decisions: dict[str, Any] = {}
         self._latest_policy_decisions_batch_count: int = -1
-        self._latest_graph_backend_status: dict[str, Any] = {}
+        self._has_cached_policy_decisions: bool = False
+        self._applied_worker_results: dict[str, dict[str, Any]] = {}
+        self._latest_graph_backend_status: dict[str, Any] = dict(
+            self.analysis_engine.detection_engine.graph.last_backend_status
+        )
         self.micro_batch_processor = MicroBatchProcessor(
             event_stream=self.event_stream,
             batch_size=batch_size,
@@ -138,6 +143,36 @@ class AnalysisPipeline:
             self._latest_graph_backend_status = dict(analysis_result["graph_backend_status"])
 
         cross_batch_snapshot = self.cross_batch_analyzer.snapshot()
+        periodic_agents = set(
+            cross_batch_snapshot.get("periodic_coordination_agents", ()) or ()
+        )
+        for periodic_id in sorted(periodic_agents):
+            target_dicts = [
+                d.get(periodic_id)
+                for d in (
+                    analysis_result.get("risk_assessments"),
+                    self._latest_risk_assessments,
+                )
+                if isinstance(d, dict) and isinstance(d.get(periodic_id), dict)
+            ]
+            for risk_item in target_dicts:
+                dims = list(risk_item.get("dimensions_triggered") or [])
+                if "temporal" not in dims:
+                    dims.append("temporal")
+                    risk_item["dimensions_triggered"] = dims
+                reasons_list = list(risk_item.get("reasons") or [])
+                if "LOW_INTENSITY_PERIODIC_COORDINATION" not in reasons_list:
+                    reasons_list.append("LOW_INTENSITY_PERIODIC_COORDINATION")
+                    risk_item["reasons"] = reasons_list
+                if risk_item.get("classification") == "NORMAL":
+                    risk_item["classification"] = "SUSPICIOUS"
+                    risk_item["risk_score"] = max(
+                        float(risk_item.get("risk_score", 0.0)), 0.25
+                    )
+                    risk_item["risk_score_100"] = max(
+                        int(risk_item.get("risk_score_100", 0)), 25
+                    )
+                    risk_item["recommended_response"] = "MARK_SUSPICIOUS"
         cross_batch_risk_assessments = cross_batch_snapshot.get(
             "runtime_risk_assessments", {}
         )
@@ -155,6 +190,7 @@ class AnalysisPipeline:
         policy_analysis_result["runtime_risk_assessments"] = (
             cross_batch_risk_assessments
         )
+        policy_analysis_result["risk_assessments"] = dict(self._latest_risk_assessments)
         policy_decisions = self.policy_engine.evaluate_analysis(
             policy_analysis_result
         )
@@ -162,6 +198,7 @@ class AnalysisPipeline:
         self._latest_policy_decisions_batch_count = int(
             cross_batch_snapshot.get("batches_processed", 0)
         )
+        self._has_cached_policy_decisions = True
 
         for runtime_agent_id, decision in policy_decisions.items():
             logger.info(
@@ -264,8 +301,14 @@ class AnalysisPipeline:
         batch_id: str,
     ) -> dict[str, Any]:
         """Apply a distributed worker's batch analysis through policy, enforcement, and recovery."""
+        if not isinstance(batch_id, str) or not batch_id.strip():
+            raise ValueError("batch_id must be a non-empty string")
         if not isinstance(analysis_result, dict):
             raise ValueError("analysis_result must be a dictionary")
+        if batch_id in self._applied_worker_results:
+            # Verify fingerprint consistency via CrossBatchAnalyzer, then return idempotently.
+            self.cross_batch_analyzer.process_batch(dict(analysis_result), batch_id=batch_id)
+            return dict(self._applied_worker_results[batch_id])
         result = self._coordinate_analysis(dict(analysis_result), batch_id=batch_id)
         event_count = int(
             result.get("event_count")
@@ -274,6 +317,9 @@ class AnalysisPipeline:
         )
         if event_count > 0:
             self.metrics.record_processed(event_count)
+        worker_dur = analysis_result.get("processing_duration_seconds")
+        if isinstance(worker_dur, (int, float)) and not isinstance(worker_dur, bool) and worker_dur >= 0:
+            self.metrics.record_batch_duration(float(worker_dur))
         enforced_actions = result.get("enforced_actions", {})
         if isinstance(enforced_actions, dict):
             quarantined_count = sum(
@@ -281,8 +327,74 @@ class AnalysisPipeline:
             )
             if quarantined_count:
                 self.metrics.record_quarantined(quarantined_count)
+        self._applied_worker_results[batch_id] = dict(result)
         self._last_ingested_result = result
         return result
+
+    def hydrate_from_coordination_store(self, coordination_store: Any) -> int:
+        """Restore coordinator cross-batch evidence, risk, policy, and metrics after restart."""
+        loader = getattr(coordination_store, "load_applied_coordinator_batches", None)
+        if not callable(loader):
+            return 0
+        applied_rows = loader()
+        hydrated = 0
+        for row in applied_rows:
+            batch_id = row.get("batch_id")
+            if not isinstance(batch_id, str) or batch_id in self._applied_worker_results:
+                continue
+            payload = row.get("coordinator_result") or row.get("analysis_result")
+            if not isinstance(payload, dict):
+                continue
+            self.cross_batch_analyzer.process_batch(dict(payload), batch_id=batch_id)
+            if isinstance(payload.get("risk_assessments"), dict):
+                self._latest_risk_assessments.update(payload["risk_assessments"])
+            if isinstance(payload.get("graph_backend_status"), dict):
+                self._latest_graph_backend_status = dict(payload["graph_backend_status"])
+
+            event_count = int(
+                payload.get("event_count")
+                if isinstance(payload.get("event_count"), int)
+                else len(payload.get("event_ids", []))
+            )
+            if event_count > 0:
+                self.metrics.record_processed(event_count)
+            dur = payload.get("processing_duration_seconds")
+            if isinstance(dur, (int, float)) and not isinstance(dur, bool) and dur >= 0:
+                self.metrics.record_batch_duration(float(dur))
+            enforced_actions = payload.get("enforced_actions", {})
+            if isinstance(enforced_actions, dict):
+                quarantined_count = sum(
+                    1 for action in enforced_actions.values() if action == "QUARANTINE"
+                )
+                if quarantined_count:
+                    self.metrics.record_quarantined(quarantined_count)
+
+            raw_decisions = payload.get("policy_decisions_json")
+            if isinstance(raw_decisions, dict):
+                restored: dict[str, PolicyDecision] = {}
+                for rid, ddict in raw_decisions.items():
+                    if not isinstance(ddict, dict):
+                        continue
+                    try:
+                        restored[rid] = PolicyDecision(
+                            runtime_agent_id=str(ddict.get("runtime_agent_id", rid)),
+                            risk_score=int(ddict.get("risk_score", 0)),
+                            risk_level=str(ddict.get("risk_level", "LOW")),
+                            action=PolicyAction(str(ddict.get("action", "MONITOR"))),
+                            reasons=tuple(ddict.get("reasons", [])),
+                        )
+                    except (ValueError, TypeError):
+                        continue
+                self._latest_policy_decisions = restored
+                self._latest_policy_decisions_batch_count = int(
+                    self.cross_batch_analyzer.snapshot().get("batches_processed", 0)
+                )
+                self._has_cached_policy_decisions = True
+
+            self._applied_worker_results[batch_id] = dict(payload)
+            self._last_ingested_result = dict(payload)
+            hydrated += 1
+        return hydrated
 
     def process(
         self,
@@ -329,9 +441,12 @@ class AnalysisPipeline:
 
         batches_processed = int(snapshot.get("batches_processed", 0))
         if (
-            self._latest_policy_decisions
+            self._has_cached_policy_decisions
             and self._latest_policy_decisions_batch_count == batches_processed
         ):
+            policy_decisions = dict(self._latest_policy_decisions)
+        elif isinstance(self.policy_engine, OPAPolicyEngine):
+            # Dashboard/read-only snapshot calls must never trigger remote OPA evaluations.
             policy_decisions = dict(self._latest_policy_decisions)
         else:
             policy_decisions = self.policy_engine.evaluate(

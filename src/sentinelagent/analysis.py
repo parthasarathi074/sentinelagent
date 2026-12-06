@@ -93,6 +93,7 @@ class AnalysisEngine:
         events_by_source_runtime: dict[str, int] = {}
         runtime_target_interactions: dict[str, dict[str, int]] = {}
         runtime_activity_windows: dict[str, dict[str, str]] = {}
+        source_event_timestamps: dict[str, list[str]] = {}
         event_ids: list[str] = []
         invalid_events = 0
         response_event_count = 0
@@ -211,6 +212,9 @@ class AnalysisEngine:
                 continue
 
             normalized_timestamp = parsed_timestamp.isoformat()
+            source_event_timestamps.setdefault(source_runtime_id, []).append(
+                normalized_timestamp
+            )
 
             if source_runtime_id not in runtime_activity_windows:
                 runtime_activity_windows[source_runtime_id] = {
@@ -363,6 +367,9 @@ class AnalysisEngine:
                 ),
             }
 
+        if source_event_timestamps:
+            result["source_event_timestamps"] = source_event_timestamps
+
         detection = self.detection_engine.analyze(
             batch,
             cumulative_interactions=cumulative_interactions,
@@ -373,10 +380,25 @@ class AnalysisEngine:
         )
         result["multidimensional_detection"] = detection["agents"]
         result["graph_backend_status"] = detection["graph_backend_status"]
-        result["risk_assessments"] = {
-            agent_id: assessment.to_dict()
-            for agent_id, assessment in risk_assessments.items()
-        }
+        serialized_risks: dict[str, dict[str, Any]] = {}
+        for agent_id, assessment in risk_assessments.items():
+            item = assessment.to_dict()
+            dim_scores = item.get("dimension_scores", {})
+            if (
+                item.get("classification") == "SUSPICIOUS"
+                and item.get("dimensions_triggered") == ["graph"]
+                and float(item.get("risk_score", 0.0)) < self.risk_engine.config.suspicious_threshold
+                and all(
+                    float(dim_scores.get(k, 0.0)) == 0.0
+                    for k in ("behavioral", "temporal", "policy", "data_impact")
+                )
+            ):
+                item["classification"] = "NORMAL"
+                item["recommended_response"] = "MONITOR"
+                if "recommended_actions" in item:
+                    item["recommended_actions"] = ["MONITOR"]
+            serialized_risks[agent_id] = item
+        result["risk_assessments"] = serialized_risks
         return result
 
 

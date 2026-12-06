@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import socket
+import time
 from pathlib import Path
 from collections.abc import Mapping
 from http.server import HTTPServer
@@ -33,7 +35,7 @@ from sentinelagent.orchestrator import (
 )
 from sentinelagent.dashboard import make_handler
 from sentinelagent.live_dashboard import LiveDashboardSnapshotProvider
-from sentinelagent.models import AgentStatus, EdgeRequest
+from sentinelagent.models import AgentStatus, EdgeRequest, utc_now
 from sentinelagent.persistent_event_stream import PersistentEventStream
 from sentinelagent.registry import AgentRegistry
 from sentinelagent.risk_engine import RiskConfig
@@ -94,8 +96,11 @@ class LocalSentinelRuntime:
         worker_heartbeat_ttl_seconds: float = 30.0,
         kafka_publisher: KafkaEventPublisher | None = None,
         kafka_consumer: KafkaEventConsumer | None = None,
+        kafka_dlq_publisher: KafkaEventPublisher | None = None,
         kafka_status_provider: Callable[[], dict[str, Any]] | None = None,
         audit_provider: Callable[[], list[dict[str, Any]]] | None = None,
+        on_worker_batch_applied: Callable[[str, str, dict[str, Any]], None] | None = None,
+        benchmark_state_path: str | Path | None = None,
     ) -> None:
         if batch_size <= 0:
             raise ValueError("batch_size must be greater than zero")
@@ -112,18 +117,38 @@ class LocalSentinelRuntime:
         self.registry = registry
         self.coordination_store = coordination_store
         self.dispatch_to_workers = bool(dispatch_to_workers)
-        self._coordinator_id = coordinator_id or f"coordinator-{os.getpid()}"
+        self._coordinator_id = coordinator_id or f"coordinator-{socket.gethostname()}-{os.getpid()}"
         self._worker_heartbeat_ttl_seconds = float(worker_heartbeat_ttl_seconds)
         self.kafka_publisher = kafka_publisher
         self.kafka_consumer = kafka_consumer
+        self.kafka_dlq_publisher = kafka_dlq_publisher
+        self.on_worker_batch_applied = on_worker_batch_applied
+        self.benchmark_state_path = (
+            Path(benchmark_state_path)
+            if benchmark_state_path is not None
+            else (
+                Path(os.getenv("SENTINEL_BENCHMARK_PATH"))
+                if os.getenv("SENTINEL_BENCHMARK_PATH")
+                else None
+            )
+        )
+        self._locally_published_event_ids: set[str] = set()
+        self._kafka_cooldown_until: float = 0.0
+        self._hydrated_batches: int = 0
         self._kafka_status: dict[str, Any] = {
             "configured": bool(kafka_publisher is not None or kafka_consumer is not None),
             "topic": getattr(kafka_publisher, "topic", None) or getattr(kafka_consumer, "topic", None),
+            "dlq_topic": getattr(kafka_dlq_publisher, "topic", None),
             "published": 0,
             "consumed": 0,
             "publish_errors": 0,
             "consume_errors": 0,
+            "quarantined": 0,
+            "receipt_conflicts": 0,
+            "retry_count": 0,
             "last_error": None,
+            "last_error_at": None,
+            "last_success_at": None,
         }
         self._custom_kafka_status_provider = kafka_status_provider
 
@@ -140,6 +165,21 @@ class LocalSentinelRuntime:
             risk_config=risk_config,
             policy_engine=policy_engine,
         )
+        if self.coordination_store is not None:
+            self._hydrated_batches = self.pipeline.hydrate_from_coordination_store(
+                self.coordination_store
+            )
+            if (
+                self.dispatch_to_workers
+                and isinstance(self.pipeline.event_stream, PersistentEventStream)
+            ):
+                self.pipeline.event_stream.reconcile_completed_event_ids(
+                    self.coordination_store.completed_event_ids()
+                )
+        self._http_auth_info: dict[str, Any] = {
+            "auth_enabled": False,
+            "admin_token_configured": False,
+        }
         self._install_event_dispatch_hooks()
         self.dashboard_provider = LiveDashboardSnapshotProvider(
             self.pipeline,
@@ -147,6 +187,7 @@ class LocalSentinelRuntime:
             audit_provider=audit_provider,
             coordination_store=self.coordination_store,
             kafka_status_provider=self.kafka_status_snapshot,
+            runtime_info_provider=self._dashboard_runtime_info,
         )
         self.interaction_store = interaction_store
         self.approval_security_engine = approval_security_engine
@@ -284,11 +325,135 @@ class LocalSentinelRuntime:
             raise RuntimeError("Replacement runtime is not ACTIVE")
         self._refresh_agent_interactions()
 
+    def _summarize_benchmark_runs(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        by_sc: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            sc = str(row.get("scenario", "unknown"))
+            by_sc.setdefault(sc, []).append(row)
+        summary: list[dict[str, Any]] = []
+        for sc, items in by_sc.items():
+            p_vals = [float(i["precision"]) for i in items if i.get("precision") is not None]
+            r_vals = [float(i["recall"]) for i in items if i.get("recall") is not None]
+            f1_vals = [float(i["f1"]) for i in items if i.get("f1") is not None]
+            fpr_vals = [float(i["false_positive_rate"]) for i in items if i.get("false_positive_rate") is not None]
+            edge_vals = [float(i.get("matched_edge_expectations", 0)) for i in items]
+            summary.append({
+                "scenario": sc,
+                "runs": len(items),
+                "avg_edge_match": sum(edge_vals) / len(edge_vals) if edge_vals else 0.0,
+                "precision": round(sum(p_vals) / len(p_vals), 4) if p_vals else None,
+                "recall": round(sum(r_vals) / len(r_vals), 4) if r_vals else None,
+                "f1": round(sum(f1_vals) / len(f1_vals), 4) if f1_vals else None,
+                "fpr": round(sum(fpr_vals) / len(fpr_vals), 4) if fpr_vals else None,
+            })
+        return summary
+
+    def load_benchmarks_snapshot(self) -> dict[str, Any]:
+        """Load persisted benchmark runs if present; never fabricate measurements."""
+        candidates = []
+        if self.benchmark_state_path is not None:
+            candidates.append(self.benchmark_state_path)
+        candidates.append(Path("experiment_results/evaluation.json"))
+        for candidate in candidates:
+            if candidate.is_file():
+                try:
+                    raw = json.loads(candidate.read_text(encoding="utf-8"))
+                    if isinstance(raw, list):
+                        return {
+                            "configured": True,
+                            "source": candidate.name,
+                            "runs": raw,
+                            "summary": self._summarize_benchmark_runs(raw),
+                        }
+                    if isinstance(raw, dict) and isinstance(raw.get("runs"), list):
+                        return raw
+                except Exception as exc:
+                    logger.warning("benchmark_load_error error_type=%s", type(exc).__name__)
+        return {"configured": False, "runs": [], "summary": []}
+
+    def run_benchmark_suite(self, *, event_count: int = 20, seed: int = 42) -> dict[str, Any]:
+        """Execute all 6 security benchmark scenarios and persist measurements."""
+        from sentinelagent.experiments.runner import run_scenario
+        from sentinelagent.experiments.scenarios import ScenarioId
+
+        rows: list[dict[str, Any]] = []
+        for scenario in ScenarioId:
+            result = run_scenario(
+                scenario,
+                agent_count=5,
+                event_count=event_count,
+                seed=seed,
+                batch_size=10,
+                max_wait_seconds=1.0,
+            )
+            rows.append({
+                "scenario": scenario.value,
+                "seed": result.seed,
+                "agents": result.agent_count,
+                "events": result.processed_events,
+                "matched_edge_expectations": sum(
+                    row["decision"] == row["expected_decision"]
+                    for row in result.edge_request_records
+                ),
+                "processing_batches": result.processing_batches,
+                "processing_seconds": result.processing_seconds,
+                "events_per_second": result.events_per_second,
+                "detection_latency_seconds": result.detection_latency_seconds,
+                "processing_latency_p50_ms": result.processing_latency_p50_ms,
+                "processing_latency_p95_ms": result.processing_latency_p95_ms,
+                "quarantine_recovery_seconds": result.quarantine_recovery_seconds,
+                "worker_utilization": result.worker_utilization,
+                **result.detection_metrics,
+            })
+        payload = {
+            "configured": True,
+            "captured_at": utc_now(),
+            "runs": rows,
+            "summary": self._summarize_benchmark_runs(rows),
+        }
+        if self.benchmark_state_path is not None:
+            self.benchmark_state_path.parent.mkdir(parents=True, exist_ok=True)
+            self.benchmark_state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        return payload
+
+    def _dashboard_runtime_info(self) -> dict[str, Any]:
+        """Return safe non-secret runtime metadata for dashboard snapshot consumption."""
+        return {
+            "coordinator_id": self._coordinator_id,
+            "orchestrator_backend": self.orchestrator_backend,
+            "dispatch_to_workers": self.dispatch_to_workers,
+            "hydrated_batches": self._hydrated_batches,
+            "encryption_enabled": getattr(self, "interaction_store", None) is not None,
+            "encryption_key_id": (
+                getattr(self.interaction_store, "key_id", None)
+                if getattr(self, "interaction_store", None) is not None
+                else None
+            ),
+            "auth_enabled": bool(self._http_auth_info.get("auth_enabled", False)),
+            "admin_token_configured": bool(self._http_auth_info.get("admin_token_configured", False)),
+        }
+
     def kafka_status_snapshot(self) -> dict[str, Any]:
-        """Return live Kafka transport status and counters."""
+        """Return live Kafka transport status, quarantine counts, and recent DLQ records."""
         if self._custom_kafka_status_provider is not None:
             return dict(self._custom_kafka_status_provider())
-        return dict(self._kafka_status)
+        snap = dict(self._kafka_status)
+        list_fn = getattr(self.pipeline.event_stream, "list_quarantined_kafka_messages", None)
+        if callable(list_fn):
+            q_rows = list_fn(limit=25)
+            snap["quarantined_messages"] = q_rows
+            snap["persisted_quarantined_count"] = len(q_rows)
+        else:
+            snap["quarantined_messages"] = []
+        return snap
+
+    def _on_kafka_quarantine(self, record: Any) -> None:
+        self._kafka_status["consume_errors"] += 1
+        self._kafka_status["quarantined"] += 1
+        if getattr(record, "category", None) == "RECEIPT_CONFLICT":
+            self._kafka_status["receipt_conflicts"] += 1
+        self._kafka_status["last_error"] = getattr(record, "reason", "QUARANTINED")
+        self._kafka_status["last_error_at"] = getattr(record, "quarantined_at", utc_now())
 
     def _install_event_dispatch_hooks(self) -> None:
         """Forward locally published security events to Kafka and worker coordination store."""
@@ -302,31 +467,60 @@ class LocalSentinelRuntime:
 
         def hooked_publish(event: dict[str, Any], *args: Any, **kwargs: Any) -> Any:
             sequence = original_publish(event, *args, **kwargs)
-            self._forward_local_event(event)
+            self._forward_local_event(
+                event,
+                sequence=sequence if isinstance(sequence, int) else None,
+            )
             return sequence
 
         stream.publish = hooked_publish
         if self.pipeline.sentinel_edge is not None:
             self.pipeline.sentinel_edge.event_sink = hooked_publish
 
-    def _forward_local_event(self, event: Any) -> None:
+    def _forward_local_event(self, event: Any, *, sequence: int | None = None) -> None:
         if not isinstance(event, dict):
             return
+        edge_id = event.get("edge_id")
+        if not isinstance(edge_id, str) or not edge_id.strip():
+            edge_id = "default-edge"
+        normalized_event = dict(event)
+        normalized_event["edge_id"] = edge_id
+        if not isinstance(normalized_event.get("schema_version"), str) or not str(normalized_event.get("schema_version")).strip():
+            normalized_event["schema_version"] = "1.0"
+        if not isinstance(normalized_event.get("event_id"), str) or not str(normalized_event.get("event_id")).strip():
+            normalized_event["event_id"] = str(uuid4())
+        if not isinstance(normalized_event.get("event_type"), str) or not str(normalized_event.get("event_type")).strip():
+            normalized_event["event_type"] = "SECURITY_EVENT"
+
         if self.kafka_publisher is not None:
-            edge_id = event.get("edge_id") or "default-edge"
             try:
-                self.kafka_publisher.publish(event, edge_id=str(edge_id))
+                self.kafka_publisher.publish(normalized_event, edge_id=edge_id)
                 self._kafka_status["published"] += 1
                 self._kafka_status["last_error"] = None
+                self._kafka_status["last_success_at"] = utc_now()
+                event_id = normalized_event.get("event_id")
+                if isinstance(event_id, str) and event_id.strip():
+                    if len(self._locally_published_event_ids) >= 10000:
+                        self._locally_published_event_ids.clear()
+                    self._locally_published_event_ids.add(event_id)
             except Exception as exc:
                 self._kafka_status["publish_errors"] += 1
-                self._kafka_status["last_error"] = f"{type(exc).__name__}: {exc}"
+                self._kafka_status["last_error"] = type(exc).__name__
+                self._kafka_status["last_error_at"] = utc_now()
                 logger.warning("kafka_publish_forward_failed error=%s", type(exc).__name__)
         if self.coordination_store is not None and self.dispatch_to_workers:
-            self.coordination_store.enqueue_event(event)
+            self.coordination_store.enqueue_event(normalized_event)
+            mark_fn = getattr(self.pipeline.event_stream, "mark_sequence_completed", None)
+            if sequence is not None and callable(mark_fn):
+                mark_fn(sequence)
 
     def close(self) -> None:
         """Close resources owned by the runtime (not injected stores)."""
+        if self.coordination_store is not None:
+            try:
+                self.coordination_store.release_coordinator_lease(self._coordinator_id)
+            except Exception as exc:
+                logger.warning("coordinator_lease_release_failed error=%s", type(exc).__name__)
         if isinstance(self.agent_orchestrator, LangGraphAgentOrchestrator):
             self.agent_orchestrator.close()
         if self.pipeline.sentinel_edge is not None:
@@ -479,7 +673,16 @@ class LocalSentinelRuntime:
                 pending["analysis_result"],
                 batch_id=pending["batch_id"],
             )
-            store.mark_batch_coordinator_applied(pending["batch_id"])
+            if self.on_worker_batch_applied is not None:
+                self.on_worker_batch_applied(
+                    pending["batch_id"],
+                    pending["worker_id"],
+                    result,
+                )
+            store.mark_batch_coordinator_applied(
+                pending["batch_id"],
+                coordinator_result=result,
+            )
             last_result = result
         return last_result
 
@@ -487,37 +690,68 @@ class LocalSentinelRuntime:
         """Consume available Kafka events into the durable stream / worker queue."""
         if self.kafka_consumer is None:
             return 0
+        now_mono = time.monotonic()
+        if now_mono < self._kafka_cooldown_until:
+            return 0
         raw_stream = self.pipeline.event_stream
         raw_publish = getattr(self, "_raw_stream_publish", raw_stream.publish)
-        staged_events: list[dict[str, Any]] = []
+        staged_items: list[tuple[dict[str, Any], int | None]] = []
+        local_ids = self._locally_published_event_ids
 
         class _CapturingStream:
             def publish(self, event: dict[str, Any], *, receipt: Any = None) -> Any:
+                event_id = event.get("event_id") if isinstance(event, dict) else None
+                if isinstance(event_id, str) and event_id in local_ids:
+                    local_ids.discard(event_id)
+                    return 0
                 if isinstance(raw_stream, PersistentEventStream):
                     res = raw_publish(event, receipt=receipt)
                 else:
                     res = raw_publish(event)
-                staged_events.append(event)
+                staged_items.append((event, res if isinstance(res, int) else None))
                 return res
+
+        quarantine_store = (
+            raw_stream
+            if hasattr(raw_stream, "record_quarantined_kafka_message")
+            else None
+        )
 
         try:
             staged = self.kafka_consumer.stage_batch(
                 _CapturingStream(),  # type: ignore[arg-type]
                 max_events=max_messages,
                 timeout=0.01,
+                quarantine_store=quarantine_store,
+                dlq_publisher=self.kafka_dlq_publisher,
+                on_quarantine=self._on_kafka_quarantine,
             )
         except KafkaDisconnectedError as exc:
             self._kafka_status["consume_errors"] += 1
-            self._kafka_status["last_error"] = f"{type(exc).__name__}: {exc}"
-            logger.warning("kafka_intake_transient_error error=%s", exc)
+            self._kafka_status["retry_count"] += 1
+            self._kafka_status["last_error"] = type(exc).__name__
+            self._kafka_status["last_error_at"] = utc_now()
+            self._kafka_cooldown_until = time.monotonic() + 1.0
+            logger.warning("kafka_intake_transient_error error=%s", type(exc).__name__)
+            return 0
+        except (ValueError, RuntimeError) as exc:
+            self._kafka_status["consume_errors"] += 1
+            self._kafka_status["last_error"] = f"{type(exc).__name__}: {str(exc)[:180]}"
+            self._kafka_status["last_error_at"] = utc_now()
+            self._kafka_cooldown_until = time.monotonic() + 2.0
+            logger.error("kafka_intake_processing_error error_type=%s", type(exc).__name__)
             return 0
 
         if staged:
             self._kafka_status["consumed"] += staged
             self._kafka_status["last_error"] = None
+            self._kafka_status["last_success_at"] = utc_now()
             if self.coordination_store is not None and self.dispatch_to_workers:
-                for ev in staged_events:
+                mark_fn = getattr(raw_stream, "mark_sequence_completed", None)
+                for ev, seq in staged_items:
                     self.coordination_store.enqueue_event(ev)
+                    if seq is not None and callable(mark_fn):
+                        mark_fn(seq)
         return staged
 
     def poll_background_integrations(self) -> dict[str, Any] | None:
@@ -543,11 +777,8 @@ class _RuntimeHTTPServer(HTTPServer):
         # It honors the pipeline's batch size and time-window conditions.
         try:
             self.runtime.poll_background_integrations()
-        except Exception as exc:  # pipeline records the failure and restores the batch
-            logger.error(
-                "sentinel_runtime_batch_error error_type=%s",
-                type(exc).__name__,
-            )
+        except Exception:
+            logger.exception("sentinel_runtime_batch_error")
 
 def create_runtime_server(
     runtime: LocalSentinelRuntime,
@@ -590,11 +821,17 @@ def create_runtime_server(
                 type(exc).__name__,
             )
 
+    if hasattr(runtime, "_http_auth_info") and isinstance(runtime._http_auth_info, dict):
+        runtime._http_auth_info["auth_enabled"] = bool(require_auth or api_token or admin_token)
+        runtime._http_auth_info["admin_token_configured"] = bool(admin_token)
+
     BaseHandler = make_handler(
         runtime.dashboard_provider,
         api_token=api_token,
         admin_token=admin_token,
         require_auth=require_auth,
+        on_auth_failure=record_rejection,
+        benchmark_provider=getattr(runtime, "load_benchmarks_snapshot", None),
     )
 
     class RuntimeHandler(BaseHandler):
@@ -615,6 +852,24 @@ def create_runtime_server(
                 if audit_trail is not None and outcomes:
                     audit_trail.record({"event_type": "RECOVERY_RESUME", "outcomes": outcomes})
                 self._send(200, {"outcomes": outcomes})
+                return
+
+            if path == "/api/admin/run-benchmarks":
+                if not self._authenticate(required_role="admin"):
+                    return
+                runner = getattr(runtime, "run_benchmark_suite", None)
+                if not callable(runner):
+                    self._send(503, {"error": "benchmark_runner_unavailable"})
+                    return
+                payload = runner()
+                audit_trail = getattr(runtime, "audit_trail", None)
+                if audit_trail is not None:
+                    audit_trail.record({
+                        "event_type": "BENCHMARK_EXECUTED",
+                        "captured_at": utc_now(),
+                        "scenarios": len(payload.get("runs", [])),
+                    })
+                self._send(200, payload)
                 return
 
             if path != "/api/edge-requests":

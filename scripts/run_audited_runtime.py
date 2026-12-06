@@ -24,7 +24,6 @@ from sentinelagent.falkordb_graph import (  # noqa: E402
 )
 from sentinelagent.kafka_adapter import (  # noqa: E402
     KafkaConfig,
-    KafkaDisconnectedError,
     KafkaEventConsumer,
     KafkaEventPublisher,
     KafkaUnavailable,
@@ -250,10 +249,21 @@ class AuditedLocalSentinelRuntime(LocalSentinelRuntime):
                     Path(audit_database_path).with_name("edge-replay.sqlite3")
                 )
 
+        if "benchmark_state_path" not in kwargs:
+            audit_database_path = getattr(audit_trail, "database_path", None)
+            if (
+                audit_database_path is not None
+                and str(audit_database_path) != ":memory:"
+            ):
+                kwargs["benchmark_state_path"] = (
+                    Path(audit_database_path).with_name("benchmarks.json")
+                )
+
         super().__init__(
             registry,
             event_stream=event_stream,
             audit_provider=self.audit_trail.list_recent,
+            on_worker_batch_applied=self._audit_worker_batch_decisions,
             **kwargs,
         )
         # Preserve coordination_store and live kafka_status wiring from super()
@@ -263,7 +273,20 @@ class AuditedLocalSentinelRuntime(LocalSentinelRuntime):
             audit_provider=self.audit_trail.list_recent,
             coordination_store=self.coordination_store,
             kafka_status_provider=self.kafka_status_snapshot,
+            runtime_info_provider=self._dashboard_runtime_info,
         )
+
+    def _audit_worker_batch_decisions(
+        self,
+        batch_id: str,
+        worker_id: str,
+        result: dict[str, Any],
+    ) -> None:
+        """Persist BATCH_SECURITY_DECISIONS when a distributed worker batch is coordinated."""
+        event = _build_analysis_audit_event(result)
+        event["batch_id"] = batch_id
+        event["worker_id"] = worker_id
+        self.audit_trail.record(event)
 
     def build_recovery_context_manifest(
         self, old_runtime_id: str, replacement_runtime_id: str, *, limit: int = 1000
@@ -424,17 +447,27 @@ def run_kafka_coordinator(
     ensure_topic: bool = False,
 ) -> None:
     """Run one broker consumer and one owner of the durable analysis state."""
+    dlq_publisher: KafkaEventPublisher | None = None
     if kafka_config is not None:
         if ensure_topic:
             ensure_kafka_topic(kafka_config)
+            if kafka_config.dlq_topic:
+                ensure_kafka_topic(kafka_config, topic_name=kafka_config.dlq_topic)
         consumer = KafkaEventConsumer.from_config(kafka_config)
+        if kafka_config.dlq_topic:
+            dlq_publisher = KafkaEventPublisher(
+                bootstrap_servers=kafka_config.bootstrap_servers,
+                topic=kafka_config.dlq_topic,
+                client_id=f"{kafka_config.client_id}-dlq",
+                connection_options=kafka_config._security_options(),
+            )
     else:
         assert config_path is not None
         config = json.loads(config_path.read_text(encoding="utf-8"))
         if not isinstance(config, dict):
             raise ValueError("Kafka coordinator configuration must be an object")
         fields = ("bootstrap_servers", "group_id", "topic")
-        extras = set(config) - {*fields, "connection_options"}
+        extras = set(config) - {*fields, "connection_options", "dlq_topic"}
         if extras or any(not isinstance(config.get(field), str) for field in fields):
             raise ValueError("Kafka configuration requires bootstrap_servers, group_id and topic")
         options = config.get("connection_options", {})
@@ -444,28 +477,34 @@ def run_kafka_coordinator(
             **{field: config[field] for field in fields},
             connection_options=options,
         )
+        dlq_topic = config.get("dlq_topic")
+        if isinstance(dlq_topic, str) and dlq_topic.strip():
+            dlq_publisher = KafkaEventPublisher(
+                bootstrap_servers=config["bootstrap_servers"],
+                topic=dlq_topic.strip(),
+                client_id="sentinel-coordinator-dlq",
+                connection_options=options,
+            )
+
+    prev_consumer = runtime.kafka_consumer
+    prev_dlq_publisher = runtime.kafka_dlq_publisher
+    runtime.kafka_consumer = consumer
+    if dlq_publisher is not None:
+        runtime.kafka_dlq_publisher = dlq_publisher
     try:
         while True:
             runtime.poll_distributed_coordination()
             if not (runtime.dispatch_to_workers and runtime.coordination_store is not None):
                 runtime.pipeline.process_pending_events()
-            try:
-                raw_stream = runtime.pipeline.event_stream
-                staged_events: list[dict[str, Any]] = []
-
-                class _CoordinatorStagingStream:
-                    def publish(self, event: dict[str, Any], *, receipt: Any = None) -> Any:
-                        res = raw_stream.publish(event, receipt=receipt)
-                        staged_events.append(event)
-                        return res
-
-                staged = consumer.stage_next(_CoordinatorStagingStream(), timeout=0.1)  # type: ignore[arg-type]
-                if staged and runtime.dispatch_to_workers and runtime.coordination_store is not None:
-                    for ev in staged_events:
-                        runtime.coordination_store.enqueue_event(ev)
-            except KafkaDisconnectedError as exc:
-                logging.warning("kafka_consumer_transient_error error=%s", exc)
+            runtime.poll_kafka_intake(max_messages=1)
     finally:
+        runtime.kafka_consumer = prev_consumer
+        runtime.kafka_dlq_publisher = prev_dlq_publisher
+        if dlq_publisher is not None:
+            try:
+                dlq_publisher.flush(timeout=1.0)
+            except Exception as exc:
+                logging.warning("kafka_dlq_publisher_flush_error error_type=%s", type(exc).__name__)
         consumer.close()
 
 
@@ -548,6 +587,7 @@ def main() -> int:
     falkordb_graph = None
     kafka_publisher = None
     kafka_consumer = None
+    kafka_dlq_publisher = None
     runtime = None
     try:
         encryption_key_hex = os.getenv("SENTINEL_INTERACTION_ENCRYPTION_KEY")
@@ -622,11 +662,25 @@ def main() -> int:
                 kcfg = KafkaConfig.from_env()
                 try:
                     ensure_kafka_topic(kcfg)
+                    if kcfg.dlq_topic:
+                        ensure_kafka_topic(kcfg, topic_name=kcfg.dlq_topic)
                 except Exception as topic_exc:
                     logging.warning("Kafka topic ensure deferred/failed: %s", type(topic_exc).__name__)
                 kafka_publisher = KafkaEventPublisher.from_config(kcfg)
                 kafka_consumer = KafkaEventConsumer.from_config(kcfg)
-                logging.info("Kafka transport attached bootstrap=%s topic=%s", kcfg.bootstrap_servers, kcfg.topic)
+                if kcfg.dlq_topic:
+                    kafka_dlq_publisher = KafkaEventPublisher(
+                        bootstrap_servers=kcfg.bootstrap_servers,
+                        topic=kcfg.dlq_topic,
+                        client_id=f"{kcfg.client_id}-dlq",
+                        connection_options=kcfg._security_options(),
+                    )
+                logging.info(
+                    "Kafka transport attached bootstrap=%s topic=%s dlq_topic=%s",
+                    kcfg.bootstrap_servers,
+                    kcfg.topic,
+                    kcfg.dlq_topic,
+                )
             except KafkaUnavailable as exc:
                 logging.warning("Kafka client unavailable (%s); continuing without Kafka", exc)
 
@@ -643,6 +697,7 @@ def main() -> int:
             dispatch_to_workers=args.worker_dispatch,
             kafka_publisher=kafka_publisher,
             kafka_consumer=kafka_consumer,
+            kafka_dlq_publisher=kafka_dlq_publisher,
         )
         if args.approved_operation:
             try:
@@ -678,6 +733,8 @@ def main() -> int:
                 (400, "invalid_content_length"),
                 (400, "invalid_request_body_size"),
                 (400, "invalid_edge_request"),
+                (401, "unauthorized"),
+                (403, "forbidden"),
                 (404, "not_found"),
                 (413, "invalid_request_body_size"),
                 (415, "content_type_must_be_application_json"),
@@ -695,6 +752,10 @@ def main() -> int:
                 }
             )
 
+        require_auth = (
+            os.getenv("SENTINEL_REQUIRE_AUTH", "false").strip().lower() in {"1", "true", "yes"}
+            or args.host not in {"127.0.0.1", "localhost", "::1"}
+        )
         server = create_runtime_server(
             runtime,
             host=args.host,
@@ -702,6 +763,7 @@ def main() -> int:
             rejection_callback=audit_http_rejection,
             api_token=os.getenv("SENTINEL_API_TOKEN") or None,
             admin_token=os.getenv("SENTINEL_ADMIN_TOKEN") or None,
+            require_auth=require_auth,
         )
         logging.info(
             "Audited SentinelAgent runtime listening on http://%s:%d",
@@ -729,12 +791,31 @@ def main() -> int:
                 runtime.close()
             except Exception as exc:
                 logging.error("runtime_close_error error_type=%s", type(exc).__name__)
+        if kafka_publisher is not None:
+            try:
+                kafka_publisher.flush(timeout=1.0)
+            except Exception as exc:
+                logging.warning("kafka_publisher_flush_error error_type=%s", type(exc).__name__)
+        if kafka_dlq_publisher is not None:
+            try:
+                kafka_dlq_publisher.flush(timeout=1.0)
+            except Exception as exc:
+                logging.warning("kafka_dlq_publisher_flush_error error_type=%s", type(exc).__name__)
         if kafka_consumer is not None:
-            kafka_consumer.close()
+            try:
+                kafka_consumer.close()
+            except Exception as exc:
+                logging.warning("kafka_consumer_close_error error_type=%s", type(exc).__name__)
         if coord_store is not None:
-            coord_store.close()
+            try:
+                coord_store.close()
+            except Exception as exc:
+                logging.warning("coord_store_close_error error_type=%s", type(exc).__name__)
         if falkordb_graph is not None:
-            falkordb_graph.close()
+            try:
+                falkordb_graph.close()
+            except Exception as exc:
+                logging.warning("falkordb_close_error error_type=%s", type(exc).__name__)
         if interaction_store is not None:
             try:
                 interaction_store.close()

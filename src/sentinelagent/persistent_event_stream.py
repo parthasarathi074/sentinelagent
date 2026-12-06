@@ -196,6 +196,23 @@ class PersistentEventStream:
                 )
                 """
             )
+            self._connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS kafka_quarantined_messages (
+                    topic TEXT NOT NULL,
+                    partition INTEGER NOT NULL,
+                    offset INTEGER NOT NULL,
+                    raw_key TEXT,
+                    payload_sha256 TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    dlq_topic TEXT,
+                    quarantined_at TEXT NOT NULL,
+                    raw_preview TEXT,
+                    PRIMARY KEY (topic, partition, offset)
+                )
+                """
+            )
 
     def _recover_in_flight_batches(self) -> None:
         """Restore interrupted batches and audit recovery atomically."""
@@ -295,6 +312,147 @@ class PersistentEventStream:
                 )
 
         return sequence_number
+
+    def mark_sequence_completed(self, sequence_number: int) -> None:
+        """Mark a single handed-off pending event row completed."""
+        if sequence_number <= 0:
+            return
+        with self._transaction():
+            self._connection.execute(
+                "UPDATE events SET status = 'completed' WHERE sequence_number = ? AND status = 'pending'",
+                (sequence_number,),
+            )
+
+    def reconcile_completed_event_ids(self, completed_event_ids: set[str]) -> int:
+        """Mark pending local stream rows completed if already completed by distributed workers."""
+        if not completed_event_ids:
+            return 0
+        updated = 0
+        with self._transaction():
+            rows = self._connection.execute(
+                "SELECT sequence_number, event_json FROM events WHERE status = 'pending'"
+            ).fetchall()
+            to_complete = []
+            for row in rows:
+                try:
+                    ev = json.loads(row["event_json"])
+                except Exception:
+                    continue
+                if isinstance(ev, dict) and ev.get("event_id") in completed_event_ids:
+                    to_complete.append(int(row["sequence_number"]))
+            if to_complete:
+                placeholders = ", ".join("?" for _ in to_complete)
+                cursor = self._connection.execute(
+                    f"UPDATE events SET status = 'completed' WHERE sequence_number IN ({placeholders})",
+                    to_complete,
+                )
+                updated = int(cursor.rowcount)
+        return updated
+
+    def has_quarantined_kafka_message(
+        self,
+        topic: str,
+        partition: int,
+        offset: int,
+        payload_sha256: str | None = None,
+    ) -> bool:
+        """Return True if a Kafka message coordinate has already been quarantined."""
+        with self._connection_lock:
+            row = self._connection.execute(
+                """
+                SELECT payload_sha256 FROM kafka_quarantined_messages
+                WHERE topic = ? AND partition = ? AND offset = ?
+                """,
+                (topic, partition, offset),
+            ).fetchone()
+            if row is None:
+                return False
+            if payload_sha256 is None:
+                return True
+            return str(row["payload_sha256"]) == payload_sha256
+
+    def record_quarantined_kafka_message(
+        self,
+        *,
+        topic: str,
+        partition: int,
+        offset: int,
+        raw_key: str | None,
+        payload_sha256: str,
+        category: str,
+        reason: str,
+        dlq_topic: str | None,
+        quarantined_at: str,
+        raw_preview: str,
+        audit_event: dict[str, Any] | None = None,
+    ) -> bool:
+        """Atomically record a quarantined Kafka message and optional audit event."""
+        with self._transaction():
+            existing = self._connection.execute(
+                """
+                SELECT payload_sha256 FROM kafka_quarantined_messages
+                WHERE topic = ? AND partition = ? AND offset = ?
+                """,
+                (topic, partition, offset),
+            ).fetchone()
+            if existing is not None:
+                return False
+            self._connection.execute(
+                """
+                INSERT INTO kafka_quarantined_messages (
+                    topic, partition, offset, raw_key, payload_sha256,
+                    category, reason, dlq_topic, quarantined_at, raw_preview
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    topic,
+                    partition,
+                    offset,
+                    raw_key,
+                    payload_sha256,
+                    category,
+                    reason,
+                    dlq_topic,
+                    quarantined_at,
+                    raw_preview,
+                ),
+            )
+            if audit_event is not None and self._audit_trail is not None:
+                self._audit_trail.record_in_transaction(
+                    self._connection,
+                    audit_event,
+                )
+        return True
+
+    def list_quarantined_kafka_messages(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        """Return recent quarantined Kafka messages (metadata + safe preview only)."""
+        with self._connection_lock:
+            rows = self._connection.execute(
+                """
+                SELECT topic, partition, offset, raw_key, payload_sha256,
+                       category, reason, dlq_topic, quarantined_at, raw_preview
+                FROM kafka_quarantined_messages
+                ORDER BY quarantined_at DESC, partition ASC, offset DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [
+                {
+                    "topic": str(row["topic"]),
+                    "partition": int(row["partition"]),
+                    "offset": int(row["offset"]),
+                    "raw_key": row["raw_key"],
+                    "payload_sha256": str(row["payload_sha256"]),
+                    "category": str(row["category"]),
+                    "reason": str(row["reason"]),
+                    "dlq_topic": row["dlq_topic"],
+                    "quarantined_at": str(row["quarantined_at"]),
+                    "raw_preview": str(row["raw_preview"] or ""),
+                }
+                for row in rows
+            ]
 
     def size(self) -> int:
         """Return the number of events waiting to be processed."""

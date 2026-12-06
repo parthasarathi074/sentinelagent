@@ -310,7 +310,9 @@ def test_simulated_consumer_duplicate_conflict_commit_failure_and_restart_replay
 
         # 4. Replay from beginning deduplicates safely
         adapter.seek_to_beginning()
-        assert len(sim.seeked) == 2
+        assert [tp.partition for tp in sim.assigned] == [0, 1]
+        assert all(tp.offset == -2 for tp in sim.assigned)
+        assert sim.seeked == []
         assert adapter.stage_next(reopened) is True
         assert reopened.size() == 1
 

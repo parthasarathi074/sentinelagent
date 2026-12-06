@@ -13,9 +13,11 @@ DATA SOURCES / CLIENT REQUESTS
 KAFKA DURABLE EVENT STREAM (KafkaEventPublisher / KafkaEventConsumer)
     |  - Topic: sentinel.events, partition key: edge_id
     |  - Durable SQLite staging (PersistentEventStream) before manual offset commit
+    |  - Poison/schema/receipt-conflict quarantine -> SQLite + audit + sentinel.events.dlq
     v
 LANGGRAPH-BASED AGENT ORCHESTRATOR (LangGraphAgentOrchestrator)
     |  - StateGraph workflow + SqliteCheckpointSaver
+    |  - Resolves non-empty edge_id on all orchestration & approval events
     |  - Preserves request_id, trace_id, workflow_id, retries, cancellation
     v
 SENTINEL EDGE SECURITY LAYER (SentinelEdge + InteractionGateway + InteractionStore)
@@ -26,13 +28,14 @@ SENTINEL EDGE SECURITY LAYER (SentinelEdge + InteractionGateway + InteractionSto
     v
 DISTRIBUTED SENTINEL WORKERS (SharedCoordinationStore + SentinelWorker)
     |  - SQLite WAL multi-process registration, heartbeats, per-edge_id leases
-    |  - Crash lease reclamation & persistent cross-batch interaction counts
+    |  - Crash lease reclamation, worker timing metrics, applied batch hydration
     v
 MICRO-BATCH PROCESSOR (MicroBatchProcessor)
-    |  - Count / max_wait_seconds triggers, edge grouping, temporal features
-    |  - Deduplication, late-event watermarking, incomplete batch flush
+    |  - Worker-integrated feature extraction, deduplication, (edge_id, timestamp) sort
+    |  - Count / max_wait_seconds triggers, late-event watermarking, incomplete flush
     v
 SENTINEL COORDINATOR (AnalysisPipeline + CrossBatchAnalyzer)
+    |  - Startup hydration from SharedCoordinationStore + queue reconciliation
     |
     v
 MULTIDIMENSIONAL DETECTION ENGINE (MultidimensionalDetectionEngine)

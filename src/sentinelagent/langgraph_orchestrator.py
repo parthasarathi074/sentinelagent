@@ -568,6 +568,43 @@ class LangGraphAgentOrchestrator:
         with self._lock:
             return deepcopy(self._orchestration_events)
 
+    def _resolve_edge_id(
+        self,
+        edge_id: str | None = None,
+        *,
+        source_logical_id: str | None = None,
+        source_runtime_id: str | None = None,
+        target_logical_id: str | None = None,
+        target_runtime_id: str | None = None,
+    ) -> str:
+        """Resolve a guaranteed non-empty logical edge_id for event envelopes."""
+        if isinstance(edge_id, str) and edge_id.strip():
+            return edge_id.strip()
+
+        src_log = source_logical_id
+        dst_log = target_logical_id
+        if not src_log and isinstance(source_runtime_id, str) and source_runtime_id.strip():
+            try:
+                src_log = self._registry.get(source_runtime_id).logical_agent_id
+            except KeyError:
+                src_log = None
+        if not dst_log and isinstance(target_runtime_id, str) and target_runtime_id.strip():
+            try:
+                dst_log = self._registry.get(target_runtime_id).logical_agent_id
+            except KeyError:
+                dst_log = None
+
+        if isinstance(src_log, str) and src_log.strip() and isinstance(dst_log, str) and dst_log.strip():
+            return f"edge-{src_log}-{dst_log}"
+        if (
+            isinstance(source_runtime_id, str)
+            and source_runtime_id.strip()
+            and isinstance(target_runtime_id, str)
+            and target_runtime_id.strip()
+        ):
+            return f"edge-{source_runtime_id}-{target_runtime_id}"
+        return "default-edge"
+
     def _emit_event(
         self,
         event_type: str,
@@ -586,6 +623,13 @@ class LangGraphAgentOrchestrator:
         reason: str | None = None,
         error_type: str | None = None,
     ) -> None:
+        resolved_edge_id = self._resolve_edge_id(
+            edge_id,
+            source_logical_id=source_logical_id,
+            source_runtime_id=source_runtime_id,
+            target_logical_id=target_logical_id,
+            target_runtime_id=target_runtime_id,
+        )
         event = {
             "event_id": str(uuid4()),
             "event_type": event_type,
@@ -594,7 +638,7 @@ class LangGraphAgentOrchestrator:
             "workflow_id": workflow_id,
             "request_id": request_id,
             "trace_id": trace_id,
-            "edge_id": edge_id,
+            "edge_id": resolved_edge_id,
             "source_agent": {
                 "logical_id": source_logical_id,
                 "runtime_id": source_runtime_id,
@@ -1062,11 +1106,17 @@ class LangGraphAgentOrchestrator:
                 self._live_approval_decisions[workflow_id] = decision
 
             # Keep the durable decision record metadata-only and fail-closed.
+            resolved_edge_id = self._resolve_edge_id(
+                state.get("edge_id"),
+                source_runtime_id=issuer_runtime_id,
+                target_runtime_id=subject_runtime_id,
+            )
             event = {
                 "event_id": str(uuid4()),
                 "event_type": "APPROVAL_VERIFICATION",
                 "schema_version": "1.0",
                 "timestamp": utc_now(),
+                "edge_id": resolved_edge_id,
                 "approval_id": (
                     approval_obj.approval_id
                     if isinstance(approval_obj, Approval)
@@ -1084,6 +1134,7 @@ class LangGraphAgentOrchestrator:
             self._approval_event_sink(event)
 
             return {
+                "edge_id": resolved_edge_id,
                 "approval_allowed": decision.allowed,
                 "approval_reason": decision.reason,
                 "approval_id": decision.approval_id,

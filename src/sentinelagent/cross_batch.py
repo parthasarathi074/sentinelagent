@@ -1,8 +1,22 @@
 import hashlib
 import json
+from datetime import datetime, timezone
+from statistics import mean, stdev
 from typing import Any
 
 from sentinelagent.interaction_graph import InteractionGraph
+
+
+def _parse_iso_timestamp(value: str) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
 
 
 # APPROVAL_BEHAVIOR_CROSS_BATCH_V1
@@ -20,6 +34,7 @@ class CrossBatchAnalyzer:
         self._approval_denials_by_reason: dict[str, int] = {}
         self._suspicious_denials_by_issuer: dict[str, int] = {}
         self._suspicious_denials_by_issuer_subject: dict[str, dict[str, int]] = {}
+        self._source_timestamps: dict[str, list[str]] = {}
 
     def _fingerprint(self, analysis_result: dict[str, Any]) -> str:
         """Create a stable fingerprint of a batch analysis result."""
@@ -140,6 +155,18 @@ class CrossBatchAnalyzer:
         if isinstance(response_count, int) and not isinstance(response_count, bool) and response_count >= 0:
             self._response_event_count += response_count
         self._merge_approval_behavior(analysis_result.get("approval_behavior"))
+
+        source_timestamps = analysis_result.get("source_event_timestamps")
+        if isinstance(source_timestamps, dict):
+            for src_id, ts_list in source_timestamps.items():
+                if not isinstance(src_id, str) or not src_id.strip() or not isinstance(ts_list, list):
+                    continue
+                buf = self._source_timestamps.setdefault(src_id, [])
+                for ts_item in ts_list:
+                    if isinstance(ts_item, str) and ts_item.strip():
+                        buf.append(ts_item)
+                if len(buf) > 32:
+                    self._source_timestamps[src_id] = buf[-32:]
 
         interactions = analysis_result.get("runtime_target_interactions", {})
         pending_updates: list[tuple[str, str, int]] = []
@@ -279,4 +306,22 @@ class CrossBatchAnalyzer:
                 },
             }
             result["approval_coordination_assessment"] = self._approval_coordination_assessment()
+
+        periodic_agents: list[str] = []
+        for src_id, ts_strings in sorted(self._source_timestamps.items()):
+            parsed_times = sorted(
+                dt for item in ts_strings if (dt := _parse_iso_timestamp(item)) is not None
+            )
+            if len(parsed_times) >= 4:
+                deltas = [
+                    (parsed_times[i + 1] - parsed_times[i]).total_seconds()
+                    for i in range(len(parsed_times) - 1)
+                ]
+                avg_delta = mean(deltas)
+                if avg_delta >= 3.0 and len(deltas) >= 3:
+                    cv = stdev(deltas) / avg_delta if avg_delta > 0 else 1.0
+                    if cv <= 0.10:
+                        periodic_agents.append(src_id)
+        if periodic_agents:
+            result["periodic_coordination_agents"] = periodic_agents
         return result

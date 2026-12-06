@@ -21,8 +21,10 @@ from typing import Any
 from sentinelagent.analysis import AnalysisEngine
 from sentinelagent.batch_worker import BatchWorker
 from sentinelagent.collusion import CollusionAssessor
+from sentinelagent.event_stream import EventStream
 from sentinelagent.falkordb_graph import FalkorDBInteractionGraph
 from sentinelagent.interaction_graph import InteractionGraph
+from sentinelagent.micro_batch import MicroBatchProcessor, _parse_event_timestamp
 
 
 logger = logging.getLogger(__name__)
@@ -215,10 +217,21 @@ class SharedCoordinationStore:
                     edge_id TEXT NOT NULL,
                     analysis_json TEXT NOT NULL,
                     coordinator_applied INTEGER NOT NULL DEFAULT 0,
-                    processed_at REAL NOT NULL
+                    processed_at REAL NOT NULL,
+                    coordinator_result_json TEXT
                 )
                 """
             )
+            cols = {
+                str(row["name"])
+                for row in self._connection.execute(
+                    "PRAGMA table_info(distributed_batch_results)"
+                ).fetchall()
+            }
+            if "coordinator_result_json" not in cols:
+                self._connection.execute(
+                    "ALTER TABLE distributed_batch_results ADD COLUMN coordinator_result_json TEXT"
+                )
 
     def close(self) -> None:
         with self._lock:
@@ -707,14 +720,78 @@ class SharedCoordinationStore:
             )
         return results
 
-    def mark_batch_coordinator_applied(self, batch_id: str) -> bool:
-        """Mark a worker batch analysis as applied by the coordinator."""
-        with self._transaction():
-            cursor = self._connection.execute(
-                "UPDATE distributed_batch_results SET coordinator_applied = 1 WHERE batch_id = ?",
-                (batch_id,),
+    def mark_batch_coordinator_applied(
+        self,
+        batch_id: str,
+        *,
+        coordinator_result: dict[str, Any] | None = None,
+    ) -> bool:
+        """Mark a worker batch analysis as applied by the coordinator and persist its outcome."""
+        coord_json = (
+            json.dumps(
+                coordinator_result,
+                sort_keys=True,
+                default=lambda obj: (
+                    obj.to_dict()
+                    if hasattr(obj, "to_dict") and callable(obj.to_dict)
+                    else (obj.value if hasattr(obj, "value") else str(obj))
+                ),
             )
+            if coordinator_result is not None
+            else None
+        )
+        with self._transaction():
+            if coord_json is not None:
+                cursor = self._connection.execute(
+                    """
+                    UPDATE distributed_batch_results
+                    SET coordinator_applied = 1, coordinator_result_json = ?
+                    WHERE batch_id = ?
+                    """,
+                    (coord_json, batch_id),
+                )
+            else:
+                cursor = self._connection.execute(
+                    "UPDATE distributed_batch_results SET coordinator_applied = 1 WHERE batch_id = ?",
+                    (batch_id,),
+                )
             return cursor.rowcount == 1
+
+    def load_applied_coordinator_batches(self) -> list[dict[str, Any]]:
+        """Return already-applied worker/coordinator batch results in processing order."""
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT batch_id, worker_id, edge_id, analysis_json, coordinator_result_json, processed_at
+                FROM distributed_batch_results
+                WHERE coordinator_applied = 1
+                ORDER BY processed_at ASC, batch_id ASC
+                """
+            ).fetchall()
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            raw_coord = row["coordinator_result_json"]
+            results.append(
+                {
+                    "batch_id": str(row["batch_id"]),
+                    "worker_id": str(row["worker_id"]),
+                    "edge_id": str(row["edge_id"]),
+                    "analysis_result": json.loads(str(row["analysis_json"])),
+                    "coordinator_result": (
+                        json.loads(str(raw_coord)) if raw_coord else None
+                    ),
+                    "processed_at": float(row["processed_at"]),
+                }
+            )
+        return results
+
+    def completed_event_ids(self) -> set[str]:
+        """Return all completed event_ids stored in distributed_events."""
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT event_id FROM distributed_events WHERE status = 'completed' AND event_id IS NOT NULL"
+            ).fetchall()
+            return {str(row["event_id"]) for row in rows}
 
     def queue_counts(self) -> dict[str, int]:
         with self._lock:
@@ -788,10 +865,42 @@ class SentinelWorker:
         self.analysis_engine = analysis_engine or AnalysisEngine(falkordb_graph=falkordb_graph)
         self.batch_callback = batch_callback
         self._stop_event = Event()
+        self._micro_batch = MicroBatchProcessor(
+            EventStream(),
+            batch_size=batch_size,
+            batch_handler=lambda _: None,
+            group_by_edge=True,
+            deduplicate_events=True,
+        )
         self._batch_worker = BatchWorker(batch_handler=self._analyze_batch)
 
     def _analyze_batch(self, events: list[Any], batch_id: str | None = None) -> dict[str, Any]:
-        return self.analysis_engine.analyze(events)
+        started = time.perf_counter()
+        deduped: list[Any] = []
+        seen_ids: set[str] = set()
+        for ev in events:
+            if isinstance(ev, dict):
+                ev_id = ev.get("event_id")
+                if isinstance(ev_id, str) and ev_id.strip():
+                    if ev_id in seen_ids:
+                        continue
+                    seen_ids.add(ev_id)
+            deduped.append(ev)
+
+        def _event_sort_key(item: Any) -> tuple[str, float]:
+            if not isinstance(item, dict):
+                return ("", 0.0)
+            edge_key = str(item.get("edge_id") or "")
+            parsed_ts = _parse_event_timestamp(item.get("timestamp"))
+            return (edge_key, parsed_ts.timestamp() if parsed_ts is not None else 0.0)
+
+        ordered = sorted(deduped, key=_event_sort_key)
+        features = self._micro_batch.extract_features(ordered)
+        result = self.analysis_engine.analyze(ordered)
+        result["batch_features"] = features
+        result["processing_duration_seconds"] = time.perf_counter() - started
+        result["worker_id"] = self.worker_id
+        return result
 
     def start(self, metadata: dict[str, Any] | None = None) -> WorkerRecord:
         return self.store.register_worker(

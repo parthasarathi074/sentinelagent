@@ -675,3 +675,281 @@ def test_compose_manifest_is_valid_yaml_and_cli_runtime_boots_with_env_wiring(tm
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5)
+
+
+def test_defect_regressions_opa_cache_5d_audit_lease_falkordb_and_shutdown(tmp_path: Path):
+    from types import SimpleNamespace
+    from sentinelagent.analysis import AnalysisEngine
+    from sentinelagent.falkordb_graph import FalkorDBConfig, FalkorDBInteractionGraph
+    from sentinelagent.kafka_adapter import KafkaDisconnectedError
+
+    seen_opa_inputs: list[dict] = []
+
+    class InspectingOPAHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            inp = body.get("input", {})
+            seen_opa_inputs.append(inp)
+            if inp.get("risk_classification") == "COLLUSIVE" or inp.get("risk_score", 0) >= 50:
+                res = {"action": "QUARANTINE", "allowed": False, "reasons": ["OPA_Q"]}
+            elif inp.get("risk_classification") == "SUSPICIOUS" or inp.get("risk_score", 0) >= 20:
+                res = {"action": "MARK_SUSPICIOUS", "allowed": True, "reasons": ["OPA_S"]}
+            else:
+                res = {"action": "MONITOR", "allowed": True, "reasons": []}
+            encoded = json.dumps({"result": res}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def log_message(self, fmt, *args):
+            return
+
+    opa_server = HTTPServer(("127.0.0.1", 0), InspectingOPAHandler)
+    opa_thread = threading.Thread(target=lambda: opa_server.serve_forever(poll_interval=0.01), daemon=True)
+    opa_thread.start()
+    opa_url = f"http://127.0.0.1:{opa_server.server_address[1]}"
+
+    class _FakeGraph:
+        def __init__(self, queries: list[str]):
+            self.queries = queries
+
+        def query(self, cypher: str, params=None):
+            self.queries.append(cypher)
+            return SimpleNamespace(result_set=[])
+
+    class _FakeFalkorClient:
+        def __init__(self):
+            self.queries: list[str] = []
+            self.closed = False
+
+        def select_graph(self, _name: str):
+            return _FakeGraph(self.queries)
+
+        def close(self):
+            self.closed = True
+
+    falkor_client = _FakeFalkorClient()
+    falkor_graph = FalkorDBInteractionGraph(FalkorDBConfig(), client=falkor_client)
+
+    registry = AgentRegistry(database_path=tmp_path / "reg.sqlite3")
+    audit = PersistentAuditTrail(tmp_path / "audit.sqlite3")
+    store = InteractionStore(
+        tmp_path / "interactions.sqlite3",
+        encryption_key=bytes(range(32)),
+        key_id="reg-key-1",
+    )
+    coord_store = SharedCoordinationStore(tmp_path / "coord.sqlite3")
+    seed_missing_agents(registry, ROOT / "config" / "local-agents.example.json")
+    registry.register(
+        AgentRecord(
+            logical_agent_id="agent-C",
+            runtime_agent_id="runtime-C-001",
+            role="processor",
+            version="1.0",
+            permissions={"message:send", "data:write"},
+            allowed_targets={"agent-B", "agent-A"},
+            credentials_reference="cred-C-001",
+        )
+    )
+    registry.activate("runtime-C-001")
+
+    published: list[tuple[bytes, bytes]] = []
+    consumed: list[tuple[bytes, bytes]] = []
+
+    class FailOnceProducer:
+        def __init__(self):
+            self.fail = True
+
+        def produce(self, topic, key, value, callback):
+            if self.fail:
+                self.fail = False
+                raise KafkaDisconnectedError("secret-sasl-token-must-not-leak")
+            published.append((key, value))
+            consumed.append((key, value))
+            callback(None, None)
+
+        def poll(self, timeout):
+            return 0
+
+        def flush(self, timeout):
+            return 0
+
+    class Msg:
+        def __init__(self, k, v):
+            self._k, self._v = k, v
+
+        def error(self):
+            return None
+
+        def key(self):
+            return self._k
+
+        def value(self):
+            return self._v
+
+    class LoopCheckConsumer:
+        def __init__(self):
+            self.idx = 0
+
+        def subscribe(self, topics):
+            pass
+
+        def poll(self, timeout):
+            if self.idx >= len(consumed):
+                return None
+            k, v = consumed[self.idx]
+            self.idx += 1
+            return Msg(k, v)
+
+        def commit(self, **kwargs):
+            return None
+
+        def close(self):
+            pass
+
+    publisher = KafkaEventPublisher(
+        "localhost:9092", "sentinel.events", producer=FailOnceProducer(), max_retries=0
+    )
+    consumer = KafkaEventConsumer("localhost:9092", "reg-group", "sentinel.events", consumer=LoopCheckConsumer())
+    opa_engine = OPAPolicyEngine(OPAConfig(url=opa_url), registry=registry, audit_sink=audit.record)
+
+    runtime = AuditedLocalSentinelRuntime(
+        registry,
+        audit,
+        interaction_store=store,
+        policy_engine=opa_engine,
+        falkordb_graph=falkor_graph,
+        coordination_store=coord_store,
+        dispatch_to_workers=True,
+        coordinator_id="coord-primary",
+        kafka_publisher=publisher,
+        kafka_consumer=consumer,
+        batch_size=10,
+        max_wait_seconds=60.0,
+    )
+
+    try:
+        # 1. Zero-batch snapshot must make ZERO OPA calls and already report FalkorDB backend
+        snap0 = runtime.dashboard_provider()
+        assert len(seen_opa_inputs) == 0
+        assert snap0["graph_backend_status"]["backend"] == "falkordb"
+
+        # 2. Failed Kafka publish sanitizes error message (never leaks secret string)
+        runtime.submit_edge_request(
+            {
+                "request_id": "reg-err-1",
+                "trace_id": "reg-trace-0",
+                "edge_id": "edge-agent-A-agent-B",
+                "source_runtime_id": "runtime-A-001",
+                "target_runtime_id": "runtime-B-001",
+                "action": "SEND_MESSAGE",
+                "requested_permission": "message:send",
+            }
+        )
+        assert runtime.kafka_status_snapshot()["last_error"] == "KafkaDisconnectedError"
+
+        # 3. Local event published -> Kafka -> poll_kafka_intake must NOT loop or duplicate
+        runtime.submit_edge_request(
+            {
+                "request_id": "reg-ok-1",
+                "trace_id": "reg-trace-1",
+                "edge_id": "edge-agent-A-agent-B",
+                "source_runtime_id": "runtime-A-001",
+                "target_runtime_id": "runtime-B-001",
+                "action": "MODIFY_DATA",
+                "requested_permission": "data:write",
+                "resource_id": "r1",
+            }
+        )
+        raw_stream_count_before = runtime.pipeline.event_stream.size()
+        runtime.poll_kafka_intake()
+        assert len(published) == 1
+        assert runtime.pipeline.event_stream.size() == raw_stream_count_before
+
+        # 4. Worker + FalkorDB processes events; coordinator audits BATCH_SECURITY_DECISIONS and is idempotent
+        worker = SentinelWorker(
+            "reg-worker-1",
+            coord_store,
+            batch_size=10,
+            analysis_engine=AnalysisEngine(falkordb_graph=falkor_graph),
+        )
+        worker.start()
+        assert worker.run_until_idle() >= 1
+        worker.stop()
+        assert len(falkor_client.queries) > 0
+
+        pending_before = coord_store.list_pending_coordinator_results()
+        assert len(pending_before) == 1
+        res = runtime.poll_distributed_coordination()
+        assert res is not None
+        assert coord_store.list_pending_coordinator_results() == []
+        assert any(e.get("event_type") == "BATCH_SECURITY_DECISIONS" for e in audit.list_recent())
+
+        # Re-applying the same worker batch_id does NOT double-count pipeline metrics
+        processed_before = runtime.pipeline.metrics_snapshot()["processed"]
+        runtime.pipeline.apply_worker_analysis_result(
+            pending_before[0]["analysis_result"],
+            batch_id=pending_before[0]["batch_id"],
+        )
+        assert runtime.pipeline.metrics_snapshot()["processed"] == processed_before
+
+        # 5. Multi-batch accumulated 5D risk_assessments preserved across Batch 2 OPA calls
+        seen_opa_inputs.clear()
+        batch1_analysis = {
+            "event_count": 1,
+            "event_ids": ["b1-e1"],
+            "events_by_source_runtime": {"runtime-A-001": 1},
+            "runtime_target_interactions": {"runtime-A-001": {"runtime-B-001": 1}},
+            "runtime_risk_assessments": {"runtime-A-001": {"risk_score": 0, "risk_level": "LOW", "reasons": []}},
+            "risk_assessments": {
+                "runtime-A-001": {
+                    "classification": "SUSPICIOUS",
+                    "risk_score_100": 35,
+                    "evidence": {},
+                    "edge_ids": ["edge-agent-A-agent-B"],
+                    "dimensions_triggered": ["policy"],
+                }
+            },
+        }
+        batch2_analysis = {
+            "event_count": 1,
+            "event_ids": ["b2-e1"],
+            "events_by_source_runtime": {"runtime-C-001": 1},
+            "runtime_target_interactions": {"runtime-C-001": {"runtime-B-001": 1}},
+            "runtime_risk_assessments": {"runtime-C-001": {"risk_score": 0, "risk_level": "LOW", "reasons": []}},
+            "risk_assessments": {
+                "runtime-C-001": {
+                    "classification": "NORMAL",
+                    "risk_score_100": 0,
+                    "evidence": {},
+                    "edge_ids": ["edge-agent-C-agent-B"],
+                    "dimensions_triggered": [],
+                }
+            },
+        }
+        runtime.pipeline.apply_worker_analysis_result(batch1_analysis, batch_id="multi-b1")
+        seen_opa_inputs.clear()
+        runtime.pipeline.apply_worker_analysis_result(batch2_analysis, batch_id="multi-b2")
+        inp_a = [i for i in seen_opa_inputs if i["agent_id"] == "runtime-A-001"]
+        assert len(inp_a) == 1
+        assert inp_a[0]["risk_classification"] == "SUSPICIOUS"
+        assert inp_a[0]["risk_score"] == 35
+
+        # 6. Runtime shutdown releases coordinator lease WITHOUT closing injected stores
+        assert coord_store.acquire_coordinator_lease("coord-standby") is None
+        runtime.close()
+        assert coord_store.acquire_coordinator_lease("coord-standby") is not None
+        assert falkor_client.closed is False
+        assert audit.verify_integrity()
+    finally:
+        opa_server.shutdown()
+        opa_server.server_close()
+        opa_thread.join(timeout=2)
+        consumer.close()
+        coord_store.close()
+        store.close()
+        audit.close()
+        registry.close()

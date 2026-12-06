@@ -50,7 +50,7 @@ services:
         max-file: "3"
 
   opa:
-    image: openpolicyagent/opa:latest-rootless
+    image: openpolicyagent/opa:latest
     container_name: sentinelagent-opa
     command:
       - "run"
@@ -133,6 +133,18 @@ services:
       FALKORDB_PORT: 6379
     volumes:
       - sentinel_state:/data/state
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import socket, sqlite3, sys; c=sqlite3.connect('/data/state/coordination.sqlite3', timeout=5); r=c.execute(\"SELECT status FROM workers WHERE worker_id LIKE 'worker-' || ? || '-%' ORDER BY last_heartbeat DESC LIMIT 1\", (socket.gethostname(),)).fetchone(); sys.exit(0 if r and r[0]=='ACTIVE' else 1)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     logging:
       driver: "json-file"
       options:

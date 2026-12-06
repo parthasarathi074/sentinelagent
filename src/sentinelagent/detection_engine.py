@@ -212,14 +212,16 @@ class TemporalDetector:
             hits_sorted = sorted(hits, key=lambda x: x[0])
             for i in range(len(hits_sorted)):
                 window_sources = {hits_sorted[i][1]}
+                window_hits = 1
                 for j in range(i + 1, len(hits_sorted)):
                     if (
                         hits_sorted[j][0] - hits_sorted[i][0]
                     ).total_seconds() <= self.config.temporal_coordination_window_seconds:
                         window_sources.add(hits_sorted[j][1])
+                        window_hits += 1
                     else:
                         break
-                if len(window_sources) >= 2:
+                if len(window_sources) >= 2 and window_hits >= 4:
                     coordinated_agents.update(window_sources)
 
         results: dict[str, DimensionResult] = {}

@@ -10,10 +10,10 @@ Implemented in [detection_engine.py](file:///C:/Users/nittu/Downloads/sentinelag
    - Abnormal target fan-out (`distinct_targets >= behavioral_target_fanout_threshold`, default `4`)
    - Unexpected operations relative to `baseline_actions` or explicit suspicious action patterns.
 
-2. **Temporal Detection (`TemporalDetector`)**
+2. **Temporal Detection (`TemporalDetector` & `CrossBatchAnalyzer`)**
    - Short-window bursts (`>= temporal_burst_count`, default `4`, within `temporal_burst_window_seconds`, default `2.0s`)
-   - Tight cross-agent coordination windows (`>= 2` distinct sources hitting a shared target within `temporal_coordination_window_seconds`, default `5.0s`)
-   - Low-intensity periodic coordination (`>= 3` evenly spaced events with interval `>= 3.0s` and coefficient of variation `<= 0.15`).
+   - Converged cross-agent coordination windows (`>= 2` distinct sources AND `>= 4` total hits targeting one runtime within `temporal_coordination_window_seconds`, default `5.0s`)
+   - Low-intensity periodic coordination (`>= 3` evenly spaced events within a batch, OR `>= 4` evenly spaced events accumulated across batches in `CrossBatchAnalyzer` with interval `>= 3.0s` and coefficient of variation `<= 0.10`)
 
 3. **Graph Detection (`GraphDetector` & `FalkorDBInteractionGraph`)**
    - Repeated directed interactions (`count > 1`)
@@ -46,6 +46,6 @@ Implemented in [risk_engine.py](file:///C:/Users/nittu/Downloads/sentinelagent-i
   - `data_impact`: `0.15`
 - **Classification rules:**
   - `COLLUSIVE`: `weighted_score >= 0.50` **AND** at least `2` dimensions triggered **AND** at least one coordination signal (`graph` or `temporal`). Prevents single-dimension spikes from being misclassified as collusion.
-  - `SUSPICIOUS`: `weighted_score >= 0.25` **OR** any single dimension score `>= 0.45`.
+  - `SUSPICIOUS`: `weighted_score >= 0.25` **OR** any single non-graph dimension score `>= 0.45` (in `AnalysisEngine.analyze()`, `graph`-only scores below `0.25` with zero behavioral/temporal/policy/data_impact signals remain `NORMAL` to avoid small-mesh topology false positives).
   - `NORMAL`: otherwise.
 - **Output fields (`RiskAssessment`):** `agent_id`, `edge_ids`, `event_ids`, `dimensions_triggered`, `dimension_scores`, `dimension_weights`, `risk_score`, `risk_score_100`, `confidence`, `classification`, `evidence`, `reasons`, `timestamp`, `recommended_response` (`MONITOR`, `MARK_SUSPICIOUS`, `QUARANTINE`, `DENY`).
