@@ -297,6 +297,15 @@ class LocalSentinelRuntime:
 
         if self.interaction_gateway is None:
             if not response_permissions:
+                if any(
+                    agent.status != AgentStatus.ACTIVE for agent in agents
+                ):
+                    logger.warning(
+                        "sentinel_runtime_no_active_interaction_pairs "
+                        "total_agents=%d; interactions remain disabled until active pairs exist",
+                        len(agents),
+                    )
+                    return
                 raise ValueError(
                     "No supported temporary-agent interaction pairs were found in the registry"
                 )
@@ -318,7 +327,7 @@ class LocalSentinelRuntime:
         self, old_runtime_id: str, replacement_runtime_id: str
     ) -> None:
         """Refresh execution and gateway identity after registry replacement."""
-        if self.agent_executor is None or self.interaction_gateway is None:
+        if self.agent_executor is None:
             return
         replacement = self.registry.get(replacement_runtime_id)
         if replacement.status != AgentStatus.ACTIVE:

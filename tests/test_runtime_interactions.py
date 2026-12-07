@@ -154,3 +154,35 @@ def test_runtime_does_not_enable_interactions_without_encrypted_store(tmp_path):
     finally:
         audit.close()
         registry.close()
+
+
+def test_runtime_restarts_cleanly_when_existing_agents_are_contained(tmp_path):
+    registry = AgentRegistry(database_path=tmp_path / "registry.sqlite3")
+    audit = PersistentAuditTrail(tmp_path / "audit.sqlite3")
+    store = InteractionStore(
+        tmp_path / "interactions.sqlite3",
+        encryption_key=bytes(range(32)),
+        key_id="contained-restart-key",
+    )
+    seed_missing_agents(registry, ROOT / "config" / "local-agents.example.json")
+    registry.mark_suspicious("runtime-A-001")
+
+    runtime = AuditedLocalSentinelRuntime(
+        registry,
+        audit,
+        interaction_store=store,
+    )
+    try:
+        assert runtime.interaction_gateway is None
+        with pytest.raises(RuntimeError, match="interactions are disabled"):
+            runtime.submit_agent_interaction(
+                "runtime-A-001",
+                "runtime-B-001",
+                {"message": "must fail closed"},
+                requested_permission="message:send",
+            )
+    finally:
+        runtime.close()
+        store.close()
+        audit.close()
+        registry.close()
