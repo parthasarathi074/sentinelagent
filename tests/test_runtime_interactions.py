@@ -186,3 +186,37 @@ def test_runtime_restarts_cleanly_when_existing_agents_are_contained(tmp_path):
         store.close()
         audit.close()
         registry.close()
+
+
+def test_runtime_starts_cleanly_for_external_v1_agents_with_interaction_store(tmp_path):
+    registry = AgentRegistry(database_path=tmp_path / "registry.sqlite3")
+    audit = PersistentAuditTrail(tmp_path / "audit.sqlite3")
+    store = InteractionStore(
+        tmp_path / "interactions.sqlite3",
+        encryption_key=bytes(range(32)),
+        key_id="external-v1-key",
+    )
+    seed_missing_agents(registry, ROOT / "config" / "personal-ai-agents.example.json")
+
+    runtime = AuditedLocalSentinelRuntime(
+        registry,
+        audit,
+        interaction_store=store,
+        external_runtime_secrets={"runtime-command-centre": "secret-cc-0123456789abcdef"},
+        external_grants_database_path=tmp_path / "grants.sqlite3",
+    )
+    try:
+        assert runtime.external_action_service is not None
+        assert runtime.interaction_gateway is None
+        with pytest.raises(RuntimeError, match="interactions are disabled"):
+            runtime.submit_agent_interaction(
+                "runtime-command-centre",
+                "runtime-computer-agent",
+                {"message": "must stay disabled"},
+                requested_permission="message:send",
+            )
+    finally:
+        runtime.close()
+        store.close()
+        audit.close()
+        registry.close()

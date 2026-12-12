@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from run_live_runtime import seed_missing_agents  # noqa: E402
 from sentinelagent.approval_security import Approval, ApprovalSecurityEngine  # noqa: E402
 from sentinelagent.distributed_workers import SharedCoordinationStore  # noqa: E402
+from sentinelagent.env_loader import load_env_file, strip_env_value  # noqa: E402
 from sentinelagent.falkordb_graph import (  # noqa: E402
     FalkorDBConfig,
     FalkorDBInteractionGraph,
@@ -258,6 +259,17 @@ class AuditedLocalSentinelRuntime(LocalSentinelRuntime):
                 kwargs["benchmark_state_path"] = (
                     Path(audit_database_path).with_name("benchmarks.json")
                 )
+
+        if "external_grants_database_path" not in kwargs:
+            audit_database_path = getattr(audit_trail, "database_path", None)
+            if (
+                audit_database_path is not None
+                and str(audit_database_path) != ":memory:"
+            ):
+                kwargs["external_grants_database_path"] = (
+                    Path(audit_database_path).with_name("external-grants.sqlite3")
+                )
+        kwargs.setdefault("external_audit_trail", audit_trail)
 
         super().__init__(
             registry,
@@ -509,7 +521,33 @@ def run_kafka_coordinator(
 
 
 def main() -> int:
+    pre_parser = argparse.ArgumentParser(add_help=False)
+    pre_parser.add_argument("--env-file", type=Path, default=ROOT / ".env")
+    pre_parser.add_argument("--no-env-file", action="store_true")
+    pre_args, _ = pre_parser.parse_known_args()
+    env_load_stats: dict[str, int] | None = None
+    if not pre_args.no_env_file:
+        env_path = pre_args.env_file.resolve()
+        if env_path.is_file():
+            env_load_stats = load_env_file(env_path, override=False)
+
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--env-file",
+        type=Path,
+        default=ROOT / ".env",
+        help="Path to .env file loaded before applying CLI defaults (existing env vars win)",
+    )
+    parser.add_argument(
+        "--no-env-file",
+        action="store_true",
+        help="Skip automatic loading of .env file",
+    )
+    parser.add_argument(
+        "--check-env",
+        action="store_true",
+        help="Validate SentinelAgent auth/crypto configuration without printing secrets and exit",
+    )
     parser.add_argument("--host", default=os.getenv("SENTINEL_DASHBOARD_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.getenv("SENTINEL_DASHBOARD_PORT", "8765")))
     parser.add_argument("--batch-size", type=int, default=10)
@@ -526,6 +564,18 @@ def main() -> int:
         help="JSON config used only to register missing local agents",
     )
     parser.add_argument("--approval-config", type=Path, help="Trusted public keys and scopes")
+    parser.add_argument(
+        "--runtime-secrets-config",
+        type=Path,
+        default=None,
+        help="Optional JSON file mapping runtime_agent_id to caller HMAC secrets",
+    )
+    parser.add_argument(
+        "--operator-keys-config",
+        type=Path,
+        default=None,
+        help="Optional JSON file mapping operator key_id to trusted Ed25519 public key",
+    )
     parser.add_argument(
         "--coordination-db",
         type=Path,
@@ -573,7 +623,57 @@ def main() -> int:
         parser.error("--batch-size and --max-wait-seconds must be greater than zero")
     if not 0 <= args.port <= 65535:
         parser.error("--port must be between 0 and 65535")
-    if args.host not in {"127.0.0.1", "localhost", "::1"} and not os.getenv("SENTINEL_API_TOKEN"):
+
+    external_runtime_secrets = None
+    if args.runtime_secrets_config is not None:
+        loaded_rt = json.loads(args.runtime_secrets_config.resolve().read_text(encoding="utf-8"))
+        if not isinstance(loaded_rt, dict):
+            parser.error("--runtime-secrets-config must contain a JSON object")
+        external_runtime_secrets = loaded_rt
+    else:
+        raw_rt_env = strip_env_value(os.getenv("SENTINEL_RUNTIME_SECRETS_JSON"))
+        if raw_rt_env:
+            os.environ["SENTINEL_RUNTIME_SECRETS_JSON"] = raw_rt_env
+
+    external_operator_keys = None
+    if args.operator_keys_config is not None:
+        loaded_keys = json.loads(args.operator_keys_config.resolve().read_text(encoding="utf-8"))
+        if not isinstance(loaded_keys, dict):
+            parser.error("--operator-keys-config must contain a JSON object")
+        external_operator_keys = loaded_keys
+    else:
+        raw_ok_env = strip_env_value(os.getenv("SENTINEL_OPERATOR_PUBLIC_KEYS_JSON"))
+        if raw_ok_env:
+            os.environ["SENTINEL_OPERATOR_PUBLIC_KEYS_JSON"] = raw_ok_env
+
+    api_token = strip_env_value(os.getenv("SENTINEL_API_TOKEN")) or None
+    admin_token = strip_env_value(os.getenv("SENTINEL_ADMIN_TOKEN")) or None
+    require_auth = (
+        strip_env_value(os.getenv("SENTINEL_REQUIRE_AUTH")).lower() in {"1", "true", "yes"}
+        or args.host not in {"127.0.0.1", "localhost", "::1"}
+    )
+
+    if args.check_env:
+        ext_rt_configured = bool(
+            external_runtime_secrets or strip_env_value(os.getenv("SENTINEL_RUNTIME_SECRETS_JSON"))
+        )
+        ext_keys_configured = bool(
+            external_operator_keys or strip_env_value(os.getenv("SENTINEL_OPERATOR_PUBLIC_KEYS_JSON"))
+        )
+        diag = {
+            "env_file_loaded": env_load_stats is not None,
+            "require_auth": require_auth,
+            "api_token_configured": bool(api_token),
+            "admin_token_configured": bool(admin_token),
+            "external_runtime_secrets_configured": ext_rt_configured,
+            "external_operator_keys_configured": ext_keys_configured,
+        }
+        print(json.dumps(diag, sort_keys=True))
+        if require_auth and not (api_token or admin_token):
+            return 2
+        return 0
+
+    if args.host not in {"127.0.0.1", "localhost", "::1"} and not api_token:
         logging.warning("Non-loopback bind requested without SENTINEL_API_TOKEN. Set SENTINEL_API_TOKEN and SENTINEL_ADMIN_TOKEN.")
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -698,6 +798,9 @@ def main() -> int:
             kafka_publisher=kafka_publisher,
             kafka_consumer=kafka_consumer,
             kafka_dlq_publisher=kafka_dlq_publisher,
+            external_runtime_secrets=external_runtime_secrets,
+            external_operator_public_keys=external_operator_keys,
+            external_grant_ttl_seconds=float(os.getenv("SENTINEL_EXTERNAL_GRANT_TTL_SECONDS", "30.0")),
         )
         if args.approved_operation:
             try:
@@ -752,17 +855,25 @@ def main() -> int:
                 }
             )
 
-        require_auth = (
-            os.getenv("SENTINEL_REQUIRE_AUTH", "false").strip().lower() in {"1", "true", "yes"}
-            or args.host not in {"127.0.0.1", "localhost", "::1"}
-        )
+        if require_auth and not (api_token or admin_token):
+            parser.error(
+                "SENTINEL_REQUIRE_AUTH=true (or non-loopback host) requires SENTINEL_API_TOKEN or "
+                "SENTINEL_ADMIN_TOKEN in environment or .env"
+            )
+        if env_load_stats is not None:
+            logging.info(
+                "Loaded .env configuration (keys=%d loaded=%d kept_existing=%d)",
+                env_load_stats["total_keys"],
+                env_load_stats["loaded"],
+                env_load_stats["kept_existing"],
+            )
         server = create_runtime_server(
             runtime,
             host=args.host,
             port=args.port,
             rejection_callback=audit_http_rejection,
-            api_token=os.getenv("SENTINEL_API_TOKEN") or None,
-            admin_token=os.getenv("SENTINEL_ADMIN_TOKEN") or None,
+            api_token=api_token,
+            admin_token=admin_token,
             require_auth=require_auth,
         )
         logging.info(

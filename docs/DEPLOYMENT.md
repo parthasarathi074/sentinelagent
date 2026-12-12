@@ -43,7 +43,10 @@ docker compose down -v
 $env:SENTINEL_ORCHESTRATOR_BACKEND = "langgraph"
 $env:SENTINEL_API_TOKEN = "replace-with-local-reader-token"
 $env:SENTINEL_ADMIN_TOKEN = "replace-with-local-admin-token"
+# Validate .env / auth configuration without starting HTTP server or exposing secrets:
+.\.venv\Scripts\python.exe .\scripts\run_audited_runtime.py --check-env
 .\.venv\Scripts\python.exe .\scripts\run_audited_runtime.py --state-dir .sentinel-state --host 127.0.0.1 --port 8765
+# (Automatically loads missing env vars from .env by default; pass --no-env-file or --env-file <path> to customize.)
 
 # 2. Start independent worker processes (separate PowerShell terminals)
 .\.venv\Scripts\python.exe .\scripts\run_worker.py --worker-id worker-1 --coordination-db .sentinel-state\coordination.sqlite3 --concurrency 2

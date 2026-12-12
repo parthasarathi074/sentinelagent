@@ -23,6 +23,7 @@ from sentinelagent.analysis_pipeline import AnalysisPipeline
 from sentinelagent.approval_security import Approval, ApprovalSecurityEngine
 from sentinelagent.detection_engine import DetectionConfig
 from sentinelagent.distributed_workers import SharedCoordinationStore
+from sentinelagent.external_actions import CallerAuthenticationError, ExternalActionService
 from sentinelagent.falkordb_graph import FalkorDBInteractionGraph
 from sentinelagent.interaction_gateway import InteractionGateway, InteractionResult
 from sentinelagent.interaction_store import InteractionStore
@@ -101,6 +102,11 @@ class LocalSentinelRuntime:
         audit_provider: Callable[[], list[dict[str, Any]]] | None = None,
         on_worker_batch_applied: Callable[[str, str, dict[str, Any]], None] | None = None,
         benchmark_state_path: str | Path | None = None,
+        external_grants_database_path: str | Path | None = None,
+        external_runtime_secrets: Mapping[str, str | bytes] | None = None,
+        external_operator_public_keys: Mapping[str, Any] | None = None,
+        external_audit_trail: Any | None = None,
+        external_grant_ttl_seconds: float = 30.0,
     ) -> None:
         if batch_size <= 0:
             raise ValueError("batch_size must be greater than zero")
@@ -191,6 +197,35 @@ class LocalSentinelRuntime:
         )
         self.interaction_store = interaction_store
         self.approval_security_engine = approval_security_engine
+
+        resolved_secrets: Mapping[str, str | bytes] | None = external_runtime_secrets
+        if resolved_secrets is None:
+            raw_secrets_json = os.getenv("SENTINEL_RUNTIME_SECRETS_JSON", "").strip()
+            if raw_secrets_json:
+                loaded_secrets = json.loads(raw_secrets_json)
+                if not isinstance(loaded_secrets, dict):
+                    raise ValueError("SENTINEL_RUNTIME_SECRETS_JSON must be a JSON object")
+                resolved_secrets = loaded_secrets
+        resolved_operator_keys: Mapping[str, Any] | None = external_operator_public_keys
+        if resolved_operator_keys is None:
+            raw_op_keys_json = os.getenv("SENTINEL_OPERATOR_PUBLIC_KEYS_JSON", "").strip()
+            if raw_op_keys_json:
+                loaded_op_keys = json.loads(raw_op_keys_json)
+                if not isinstance(loaded_op_keys, dict):
+                    raise ValueError("SENTINEL_OPERATOR_PUBLIC_KEYS_JSON must be a JSON object")
+                resolved_operator_keys = loaded_op_keys
+        self.external_action_service: ExternalActionService | None = None
+        if resolved_secrets is not None or external_grants_database_path is not None:
+            self.external_action_service = ExternalActionService(
+                registry=self.registry,
+                runtime_secrets=resolved_secrets,
+                trusted_operator_keys=resolved_operator_keys,
+                database_path=external_grants_database_path,
+                audit_trail=external_audit_trail,
+                pipeline=self.pipeline,
+                grant_ttl_seconds=external_grant_ttl_seconds,
+            )
+
         self.agent_executor: AgentExecutor | None = None
         self.interaction_gateway: InteractionGateway | None = None
         if interaction_store is not None:
@@ -297,13 +332,16 @@ class LocalSentinelRuntime:
 
         if self.interaction_gateway is None:
             if not response_permissions:
-                if any(
-                    agent.status != AgentStatus.ACTIVE for agent in agents
+                if (
+                    any(agent.status != AgentStatus.ACTIVE for agent in agents)
+                    or self.external_action_service is not None
                 ):
                     logger.warning(
                         "sentinel_runtime_no_active_interaction_pairs "
-                        "total_agents=%d; interactions remain disabled until active pairs exist",
+                        "total_agents=%d external_actions=%s; "
+                        "interactions remain disabled until active pairs exist",
                         len(agents),
+                        self.external_action_service is not None,
                     )
                     return
                 raise ValueError(
@@ -536,6 +574,8 @@ class LocalSentinelRuntime:
             self.pipeline.sentinel_edge.close()
         if self.pipeline.recovery_manager is not None:
             self.pipeline.recovery_manager.close()
+        if getattr(self, "external_action_service", None) is not None:
+            self.external_action_service.close()
 
     def submit_agent_interaction(
         self,
@@ -844,6 +884,62 @@ def create_runtime_server(
     )
 
     class RuntimeHandler(BaseHandler):
+        def _read_json_bytes_and_dict(self) -> tuple[bytes, dict[str, Any]] | None:
+            content_type = self.headers.get("Content-Type", "")
+            if "application/json" not in content_type.lower():
+                record_rejection(415, "content_type_must_be_application_json")
+                self._send(415, {"error": "content_type_must_be_application_json"})
+                return None
+
+            raw_length = self.headers.get("Content-Length")
+            try:
+                length = int(raw_length or "0")
+            except ValueError:
+                record_rejection(400, "invalid_content_length")
+                self._send(400, {"error": "invalid_content_length"})
+                return None
+
+            if length <= 0 or length > MAX_REQUEST_BYTES:
+                status = 413 if length > MAX_REQUEST_BYTES else 400
+                record_rejection(status, "invalid_request_body_size")
+                self._send(status, {"error": "invalid_request_body_size"})
+                return None
+
+            raw_bytes = self.rfile.read(length)
+            try:
+                payload = json.loads(raw_bytes.decode("utf-8"))
+                if not isinstance(payload, dict):
+                    raise ValueError("JSON body must be an object")
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                record_rejection(400, "invalid_edge_request")
+                self._send(400, {"error": "invalid_edge_request", "detail": str(exc)})
+                return None
+            return raw_bytes, payload
+
+        def do_GET(self) -> None:  # noqa: N802 - stdlib handler contract
+            path = urlparse(self.path).path
+            if path == "/api/v1/security/capabilities":
+                if not self._authenticate(required_role="reader"):
+                    return
+                svc = getattr(runtime, "external_action_service", None)
+                if svc is not None:
+                    self._send(200, svc.capabilities())
+                else:
+                    self._send(
+                        200,
+                        {
+                            "service_id": "sentinelagent",
+                            "contract_version": "1.0",
+                            "supported_contract_versions": ["1.0"],
+                            "enabled_operations": ["check_edge"],
+                            "enforcement_ready": False,
+                            "policy_revision": "edge-only",
+                            "supports_v1_actions": False,
+                        },
+                    )
+                return
+            super().do_GET()
+
         def do_POST(self) -> None:  # noqa: N802 - stdlib handler contract
             path = urlparse(self.path).path
 
@@ -879,6 +975,80 @@ def create_runtime_server(
                         "scenarios": len(payload.get("runs", [])),
                     })
                 self._send(200, payload)
+                return
+
+            if path == "/api/admin/revoke-grant":
+                if not self._authenticate(required_role="admin"):
+                    return
+                parsed = self._read_json_bytes_and_dict()
+                if parsed is None:
+                    return
+                _, body = parsed
+                svc = getattr(runtime, "external_action_service", None)
+                if svc is None:
+                    self._send(503, {"error": "external_actions_unavailable"})
+                    return
+                grant_id = body.get("grant_id")
+                if not isinstance(grant_id, str) or not grant_id.strip():
+                    self._send(400, {"error": "invalid_grant_id"})
+                    return
+                revoked = svc.revoke_grant(
+                    grant_id.strip(),
+                    reason=str(body.get("reason") or "operator_revoked"),
+                )
+                self._send(200, {"revoked": revoked, "grant_id": grant_id.strip()})
+                return
+
+            if path in {
+                "/api/v1/security/deliver",
+                "/api/v1/security/authorize",
+                "/api/v1/security/grants/redeem",
+                "/api/v1/security/outcomes",
+            }:
+                if not self._authenticate(required_role="reader"):
+                    return
+                svc = getattr(runtime, "external_action_service", None)
+                if svc is None or not svc.configured:
+                    self._send(503, {"error": "external_actions_not_configured"})
+                    return
+                parsed = self._read_json_bytes_and_dict()
+                if parsed is None:
+                    return
+                raw_bytes, body = parsed
+                headers_map = {k: v for k, v in self.headers.items()}
+                try:
+                    if path == "/api/v1/security/deliver":
+                        res = svc.deliver_message(
+                            body, headers=headers_map, body_bytes=raw_bytes, method="POST", path=path
+                        )
+                    elif path == "/api/v1/security/authorize":
+                        res = svc.authorize_action(
+                            body, headers=headers_map, body_bytes=raw_bytes, method="POST", path=path
+                        )
+                    elif path == "/api/v1/security/grants/redeem":
+                        res = svc.redeem_grant(
+                            body, headers=headers_map, body_bytes=raw_bytes, method="POST", path=path
+                        )
+                    else:
+                        res = svc.record_outcome(
+                            body, headers=headers_map, body_bytes=raw_bytes, method="POST", path=path
+                        )
+                except CallerAuthenticationError as exc:
+                    if exc.status_code in (401, 403):
+                        record_rejection(exc.status_code, "unauthorized" if exc.status_code == 401 else "forbidden")
+                    self._send(exc.status_code, {"error": exc.error_code})
+                    return
+                except ValueError as exc:
+                    self._send(400, {"error": "invalid_security_request", "detail": str(exc)[:120]})
+                    return
+                except Exception as exc:
+                    logger.error(
+                        "sentinel_external_action_error error_type=%s",
+                        type(exc).__name__,
+                    )
+                    self._send(500, {"error": "security_action_unavailable"})
+                    return
+                self._send(200, res)
                 return
 
             if path != "/api/edge-requests":

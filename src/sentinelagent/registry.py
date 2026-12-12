@@ -49,8 +49,12 @@ class AgentRegistry:
             if path != ":memory:":
                 Path(path).parent.mkdir(parents=True, exist_ok=True)
 
-            self._connection = sqlite3.connect(path, check_same_thread=False)
+            self._connection = sqlite3.connect(path, timeout=5.0, check_same_thread=False)
             self._connection.row_factory = sqlite3.Row
+            self._connection.execute("PRAGMA busy_timeout = 5000")
+            if path != ":memory:":
+                self._connection.execute("PRAGMA journal_mode = WAL")
+                self._connection.execute("PRAGMA synchronous = FULL")
 
             try:
                 self._create_table()

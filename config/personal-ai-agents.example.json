@@ -1,0 +1,140 @@
+{
+  "agents": [
+    {
+      "logical_agent_id": "command-centre",
+      "runtime_agent_id": "runtime-command-centre",
+      "role": "coordinator",
+      "version": "1.0",
+      "permissions": ["delegate", "computer.plan", "email.plan", "messaging.plan", "daily.plan", "knowledge.plan", "voice.plan"],
+      "allowed_targets": [
+        "computer-agent",
+        "email-agent",
+        "messaging-agent",
+        "daily-agent",
+        "knowledge-agent",
+        "voice-agent",
+        "windows-executor"
+      ],
+      "activate_on_first_registration": true
+    },
+    {
+      "logical_agent_id": "computer-agent",
+      "runtime_agent_id": "runtime-computer-agent",
+      "role": "computer",
+      "version": "1.0",
+      "permissions": [
+        "computer.read",
+        "computer.mkdir",
+        "computer.write",
+        "computer.edit",
+        "computer.move",
+        "computer.copy",
+        "computer.delete_file",
+        "computer.test",
+        "computer.inspect",
+        "computer.scaffold",
+        "computer.docs",
+        "computer.launch_app",
+        "computer.run_shell"
+      ],
+      "allowed_targets": ["command-centre", "windows-executor"],
+      "activate_on_first_registration": true
+    },
+    {
+      "logical_agent_id": "email-agent",
+      "runtime_agent_id": "runtime-email-agent",
+      "role": "email",
+      "version": "1.0",
+      "permissions": [
+        "email.read",
+        "email.search",
+        "email.summarize",
+        "email.draft",
+        "email.send",
+        "email.forward",
+        "email.label",
+        "email.attachment"
+      ],
+      "allowed_targets": ["command-centre", "windows-executor"],
+      "activate_on_first_registration": true
+    },
+    {
+      "logical_agent_id": "messaging-agent",
+      "runtime_agent_id": "runtime-messaging-agent",
+      "role": "messaging",
+      "version": "1.0",
+      "permissions": [
+        "messaging.read",
+        "messaging.search",
+        "messaging.summarize",
+        "messaging.draft",
+        "messaging.send",
+        "messaging.schedule"
+      ],
+      "allowed_targets": ["command-centre", "windows-executor"],
+      "activate_on_first_registration": true
+    },
+    {
+      "logical_agent_id": "daily-agent",
+      "runtime_agent_id": "runtime-daily-agent",
+      "role": "daily",
+      "version": "1.0",
+      "permissions": [
+        "daily.read",
+        "daily.write",
+        "daily.remind",
+        "daily.schedule",
+        "daily.delete"
+      ],
+      "allowed_targets": ["command-centre", "windows-executor"],
+      "activate_on_first_registration": true
+    },
+    {
+      "logical_agent_id": "knowledge-agent",
+      "runtime_agent_id": "runtime-knowledge-agent",
+      "role": "knowledge",
+      "version": "1.0",
+      "permissions": [
+        "knowledge.read",
+        "knowledge.import",
+        "knowledge.search",
+        "knowledge.answer",
+        "knowledge.delete"
+      ],
+      "allowed_targets": ["command-centre", "windows-executor"],
+      "activate_on_first_registration": true
+    },
+    {
+      "logical_agent_id": "voice-agent",
+      "runtime_agent_id": "runtime-voice-agent",
+      "role": "voice",
+      "version": "1.0",
+      "permissions": [
+        "voice.stt",
+        "voice.tts",
+        "voice.command",
+        "voice.call",
+        "voice.answer_call"
+      ],
+      "allowed_targets": ["command-centre", "windows-executor"],
+      "activate_on_first_registration": true
+    },
+    {
+      "logical_agent_id": "windows-executor",
+      "runtime_agent_id": "runtime-executor",
+      "role": "executor",
+      "version": "1.0",
+      "permissions": ["executor.redeem"],
+      "allowed_targets": [
+        "command-centre",
+        "computer-agent",
+        "email-agent",
+        "messaging-agent",
+        "daily-agent",
+        "knowledge-agent",
+        "voice-agent"
+      ],
+      "activate_on_first_registration": true
+    }
+  ]
+}

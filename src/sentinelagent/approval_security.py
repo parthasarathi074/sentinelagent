@@ -13,7 +13,7 @@ import json
 import sqlite3
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import RLock
 from typing import Any, Callable
@@ -23,6 +23,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
     Ed25519PublicKey,
 )
+from cryptography.hazmat.primitives.serialization import load_pem_public_key
 
 from .models import AgentStatus
 from .registry import AgentRegistry
@@ -415,3 +416,359 @@ class ApprovalSecurityEngine:
 
     def __exit__(self, exc_type, exc_value, traceback) -> None:
         self.close()
+
+
+def load_ed25519_public_key(raw: Ed25519PublicKey | bytes | str) -> Ed25519PublicKey:
+    """Parse an Ed25519 public key from key object, 32 raw bytes, base64, hex, or PEM."""
+    if isinstance(raw, Ed25519PublicKey):
+        return raw
+    if isinstance(raw, (bytes, bytearray)):
+        if len(raw) == 32:
+            return Ed25519PublicKey.from_public_bytes(bytes(raw))
+        decoded = bytes(raw).decode("utf-8")
+        return load_ed25519_public_key(decoded)
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("Operator public key must be non-empty")
+    text = raw.strip()
+    if text.startswith("-----BEGIN PUBLIC KEY-----"):
+        loaded = load_pem_public_key(text.encode("utf-8"))
+        if not isinstance(loaded, Ed25519PublicKey):
+            raise TypeError("PEM key must be an Ed25519 public key")
+        return loaded
+    if len(text) == 64:
+        try:
+            raw_hex = bytes.fromhex(text)
+            if len(raw_hex) == 32:
+                return Ed25519PublicKey.from_public_bytes(raw_hex)
+        except ValueError:
+            pass
+    raw_b64 = base64.b64decode(text, validate=True)
+    if len(raw_b64) != 32:
+        raise ValueError("Ed25519 base64 public key must decode to 32 bytes")
+    return Ed25519PublicKey.from_public_bytes(raw_b64)
+
+
+@dataclass(frozen=True)
+class OperatorApprovalProof:
+    """Ed25519-signed operator approval bound to task, step, runtime, executor, tool, and digest."""
+
+    schema_version: str
+    key_id: str
+    approval_id: str
+    task_id: str
+    step_id: str
+    trace_id: str
+    runtime_id: str
+    executor_id: str
+    tool_id: str
+    operation: str
+    argument_digest: str
+    workspace: str
+    destination: str
+    approved_by: str
+    issued_at: str
+    expires_at: str
+    signature: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "key_id": self.key_id,
+            "approval_id": self.approval_id,
+            "task_id": self.task_id,
+            "step_id": self.step_id,
+            "trace_id": self.trace_id,
+            "runtime_id": self.runtime_id,
+            "executor_id": self.executor_id,
+            "tool_id": self.tool_id,
+            "operation": self.operation,
+            "argument_digest": self.argument_digest,
+            "workspace": self.workspace,
+            "destination": self.destination,
+            "approved_by": self.approved_by,
+            "issued_at": self.issued_at,
+            "expires_at": self.expires_at,
+            "signature": self.signature,
+        }
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, Any]) -> "OperatorApprovalProof":
+        required = (
+            "schema_version",
+            "key_id",
+            "approval_id",
+            "task_id",
+            "step_id",
+            "trace_id",
+            "runtime_id",
+            "executor_id",
+            "tool_id",
+            "operation",
+            "argument_digest",
+            "approved_by",
+            "issued_at",
+            "expires_at",
+            "signature",
+        )
+        for field_name in required:
+            _required_text(data.get(field_name), field_name)
+        workspace_raw = data.get("workspace")
+        destination_raw = data.get("destination")
+        return cls(
+            schema_version=str(data["schema_version"]),
+            key_id=str(data["key_id"]),
+            approval_id=str(data["approval_id"]),
+            task_id=str(data["task_id"]),
+            step_id=str(data["step_id"]),
+            trace_id=str(data["trace_id"]),
+            runtime_id=str(data["runtime_id"]),
+            executor_id=str(data["executor_id"]),
+            tool_id=str(data["tool_id"]),
+            operation=str(data["operation"]),
+            argument_digest=str(data["argument_digest"]),
+            workspace=str(workspace_raw) if workspace_raw is not None else "",
+            destination=str(destination_raw) if destination_raw is not None else "",
+            approved_by=str(data["approved_by"]),
+            issued_at=str(data["issued_at"]),
+            expires_at=str(data["expires_at"]),
+            signature=str(data["signature"]),
+        )
+
+
+def _operator_approval_message(proof: OperatorApprovalProof) -> bytes:
+    body = {
+        "schema_version": proof.schema_version,
+        "key_id": proof.key_id,
+        "approval_id": proof.approval_id,
+        "task_id": proof.task_id,
+        "step_id": proof.step_id,
+        "trace_id": proof.trace_id,
+        "runtime_id": proof.runtime_id,
+        "executor_id": proof.executor_id,
+        "tool_id": proof.tool_id,
+        "operation": proof.operation,
+        "argument_digest": proof.argument_digest,
+        "workspace": proof.workspace,
+        "destination": proof.destination,
+        "approved_by": proof.approved_by,
+        "issued_at": proof.issued_at,
+        "expires_at": proof.expires_at,
+    }
+    return _canonical_bytes(body)
+
+
+def sign_operator_approval(
+    private_key: Ed25519PrivateKey,
+    *,
+    key_id: str,
+    approval_id: str,
+    task_id: str,
+    step_id: str,
+    trace_id: str,
+    runtime_id: str,
+    executor_id: str,
+    tool_id: str,
+    operation: str,
+    argument_digest: str,
+    workspace: str | None = None,
+    destination: str | None = None,
+    approved_by: str = "operator",
+    issued_at: str,
+    expires_at: str,
+) -> OperatorApprovalProof:
+    """Create a canonical Ed25519-signed OperatorApprovalProof."""
+    if not isinstance(private_key, Ed25519PrivateKey):
+        raise TypeError("private_key must be an Ed25519PrivateKey")
+    issued = _parse_timestamp(issued_at, "issued_at")
+    expires = _parse_timestamp(expires_at, "expires_at")
+    if expires <= issued:
+        raise ValueError("expires_at must be later than issued_at")
+
+    proof = OperatorApprovalProof(
+        schema_version="1.0",
+        key_id=_required_text(key_id, "key_id"),
+        approval_id=_required_text(approval_id, "approval_id"),
+        task_id=_required_text(task_id, "task_id"),
+        step_id=_required_text(step_id, "step_id"),
+        trace_id=_required_text(trace_id, "trace_id"),
+        runtime_id=_required_text(runtime_id, "runtime_id"),
+        executor_id=_required_text(executor_id, "executor_id"),
+        tool_id=_required_text(tool_id, "tool_id"),
+        operation=_required_text(operation, "operation"),
+        argument_digest=_required_text(argument_digest, "argument_digest"),
+        workspace=workspace or "",
+        destination=destination or "",
+        approved_by=_required_text(approved_by, "approved_by"),
+        issued_at=issued_at,
+        expires_at=expires_at,
+        signature="",
+    )
+    sig = base64.b64encode(private_key.sign(_operator_approval_message(proof))).decode("ascii")
+    return OperatorApprovalProof(**{**proof.__dict__, "signature": sig})
+
+
+class OperatorApprovalVerifier:
+    """Independently verifies Ed25519 operator approval proofs and prevents replay in SQLite."""
+
+    def __init__(
+        self,
+        *,
+        registry: AgentRegistry,
+        trusted_operator_keys: Mapping[str, Ed25519PublicKey | bytes | str],
+        connection: sqlite3.Connection | None = None,
+        replay_database_path: str | Path | None = None,
+        max_validity_seconds: int = 3600,
+        max_clock_skew_seconds: float = 300.0,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        if not isinstance(trusted_operator_keys, Mapping) or not trusted_operator_keys:
+            raise ValueError("trusted_operator_keys must be a non-empty mapping")
+        self.registry = registry
+        self._keys: dict[str, Ed25519PublicKey] = {
+            _required_text(kid, "key_id"): load_ed25519_public_key(kval)
+            for kid, kval in trusted_operator_keys.items()
+        }
+        self._max_validity_seconds = int(max_validity_seconds)
+        self._max_clock_skew_seconds = float(max_clock_skew_seconds)
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._lock = RLock()
+        self._owns_conn = connection is None
+        if connection is not None:
+            self._conn = connection
+        else:
+            db_str = str(replay_database_path) if replay_database_path is not None else ":memory:"
+            if db_str != ":memory:":
+                Path(db_str).parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(
+                db_str,
+                timeout=5.0,
+                isolation_level=None,
+                check_same_thread=False,
+            )
+            self._conn.execute("PRAGMA busy_timeout = 5000")
+            if db_str != ":memory:":
+                self._conn.execute("PRAGMA journal_mode = WAL")
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS consumed_operator_approvals (
+                approval_id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                step_id TEXT NOT NULL,
+                key_id TEXT NOT NULL,
+                consumed_at TEXT NOT NULL
+            )
+            """
+        )
+
+    def verify_and_consume(
+        self,
+        proof_input: OperatorApprovalProof | Mapping[str, Any] | None,
+        *,
+        approval_reference: str | None,
+        task_id: str,
+        trace_id: str,
+        runtime_id: str,
+        executor_id: str,
+        tool_id: str,
+        operation: str,
+        argument_digest: str,
+        workspace: str = "",
+        destination: str = "",
+    ) -> ApprovalDecision:
+        """Verify Ed25519 operator signature, bindings, expiry, non-agent actor, and consume once."""
+        if proof_input is None:
+            return ApprovalDecision(False, "MISSING_SIGNATURE", approval_reference, argument_digest)
+        try:
+            proof = (
+                proof_input
+                if isinstance(proof_input, OperatorApprovalProof)
+                else OperatorApprovalProof.from_mapping(proof_input)
+            )
+        except (TypeError, ValueError):
+            return ApprovalDecision(False, "MALFORMED_PROOF", approval_reference, argument_digest)
+
+        if proof.schema_version != "1.0":
+            return ApprovalDecision(False, "UNSUPPORTED_SCHEMA", proof.approval_id, argument_digest)
+        if not approval_reference or proof.approval_id != approval_reference:
+            return ApprovalDecision(False, "APPROVAL_REFERENCE_MISMATCH", proof.approval_id, argument_digest)
+        if proof.task_id != task_id:
+            return ApprovalDecision(False, "TASK_MISMATCH", proof.approval_id, argument_digest)
+        if proof.trace_id != trace_id:
+            return ApprovalDecision(False, "TRACE_MISMATCH", proof.approval_id, argument_digest)
+        if proof.runtime_id != runtime_id:
+            return ApprovalDecision(False, "RUNTIME_MISMATCH", proof.approval_id, argument_digest)
+        if proof.executor_id != executor_id:
+            return ApprovalDecision(False, "EXECUTOR_MISMATCH", proof.approval_id, argument_digest)
+        if proof.tool_id != tool_id:
+            return ApprovalDecision(False, "TOOL_MISMATCH", proof.approval_id, argument_digest)
+        if proof.operation != operation:
+            return ApprovalDecision(False, "OPERATION_MISMATCH", proof.approval_id, argument_digest)
+        if len(proof.argument_digest) != 64 or not hmac.compare_digest(
+            proof.argument_digest, argument_digest
+        ):
+            return ApprovalDecision(False, "ARGUMENT_DIGEST_MISMATCH", proof.approval_id, argument_digest)
+        if proof.workspace != (workspace or ""):
+            return ApprovalDecision(False, "WORKSPACE_MISMATCH", proof.approval_id, argument_digest)
+        if proof.destination != (destination or ""):
+            return ApprovalDecision(False, "DESTINATION_MISMATCH", proof.approval_id, argument_digest)
+
+        # Prevent agents from signing off as the human operator
+        known_ids = {
+            a.runtime_agent_id for a in self.registry.all_agents()
+        } | {a.logical_agent_id for a in self.registry.all_agents()}
+        if (
+            proof.approved_by in known_ids
+            or proof.approved_by.startswith("runtime-")
+            or proof.approved_by.endswith("-agent")
+        ):
+            return ApprovalDecision(False, "SELF_APPROVAL_NOT_ALLOWED", proof.approval_id, argument_digest)
+
+        pub = self._keys.get(proof.key_id)
+        if pub is None:
+            return ApprovalDecision(False, "UNTRUSTED_KEY", proof.approval_id, argument_digest)
+
+        try:
+            issued = _parse_timestamp(proof.issued_at, "issued_at")
+            expires = _parse_timestamp(proof.expires_at, "expires_at")
+            now = self._clock().astimezone(timezone.utc)
+        except (TypeError, ValueError):
+            return ApprovalDecision(False, "INVALID_TIMESTAMP", proof.approval_id, argument_digest)
+
+        if expires <= issued or (expires - issued).total_seconds() > self._max_validity_seconds:
+            return ApprovalDecision(False, "INVALID_VALIDITY_WINDOW", proof.approval_id, argument_digest)
+        if issued > now + timedelta(seconds=self._max_clock_skew_seconds):
+            return ApprovalDecision(False, "NOT_YET_VALID", proof.approval_id, argument_digest)
+        if expires <= now:
+            return ApprovalDecision(False, "EXPIRED", proof.approval_id, argument_digest)
+
+        try:
+            sig_bytes = base64.b64decode(proof.signature, validate=True)
+            pub.verify(sig_bytes, _operator_approval_message(proof))
+        except (ValueError, TypeError, InvalidSignature):
+            return ApprovalDecision(False, "INVALID_SIGNATURE", proof.approval_id, argument_digest)
+
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO consumed_operator_approvals
+                        (approval_id, task_id, step_id, key_id, consumed_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (proof.approval_id, proof.task_id, proof.step_id, proof.key_id, now.isoformat()),
+                )
+                self._conn.execute("COMMIT")
+            except sqlite3.IntegrityError:
+                self._conn.execute("ROLLBACK")
+                return ApprovalDecision(False, "REPLAYED", proof.approval_id, argument_digest)
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+        return ApprovalDecision(True, "APPROVED", proof.approval_id, argument_digest)
+
+    def close(self) -> None:
+        if self._owns_conn:
+            with self._lock:
+                self._conn.close()
